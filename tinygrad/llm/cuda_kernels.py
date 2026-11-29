@@ -2,7 +2,7 @@ from __future__ import annotations
 import ctypes, functools, math, struct
 from tinygrad import Tensor, UOp, Device, dtypes, Context
 from tinygrad.dtype import DType
-from tinygrad.helpers import SLOP, ceildiv, prod
+from tinygrad.helpers import SLOP, ceildiv, prod, getenv
 from tinygrad.renderer import Estimates
 from tinygrad.renderer.cstyle import CUDARenderer
 from tinygrad.uop.ops import Ops, KernelInfo
@@ -1648,7 +1648,7 @@ def cuda_short_conv_step(state:Tensor, x:Tensor, weight_f32:Tensor, pos_buf:Tens
     extra.append(_as_contig(res_last, dtypes.float32))
 
   b_sfx = f"_b{B}" if B > 1 else ""
-  if T_max > 16:
+  if T_max > (16 if getenv("FUSE_SHORT_CONV", 1) else 1):
     tile_t = 16
     g1 = ceildiv(T_max, tile_t)
     name_a = f"cuda_short_conv_par_{T_max}_{C}_{int(has_taps)}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}"
@@ -1917,7 +1917,7 @@ def cuda_moe_weighted_sum_conv(x_down:Tensor, probs:Tensor, state:Tensor, weight
   elif has_rl and res_last is not None: extra.append(_as_contig(res_last, dtypes.float32))
 
   b_sfx = f"_b{B}" if B > 1 else ""
-  if T_max > 16:
+  if T_max > (16 if getenv("FUSE_MOE_SUM_CONV", 1) else 1):
     tile_t = 16
     g1 = ceildiv(T_max, tile_t)
     name_a = f"cuda_moe_sum_conv_par_{T_max}_{K}_{C}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}"
@@ -3645,7 +3645,7 @@ def cuda_rel_kv_prep(q_in:Tensor, k_in:Tensor, v_in:Tensor,
   kvb_sfx = f"_kvb{kv_b_dim}" if kv_b_dim != B else ""
   fp8_sfx = "_fp8" if kv_fp8 else ""
   b_sfx = f"_b{B}" if B > 1 else ""
-  if T_max > 16:
+  if T_max > (16 if getenv("FUSE_REL_KV_PREP", 1) else 1):
     tile_t = 16
     g1 = ceildiv(T_max, tile_t)
     name_a = f"cuda_rel_kv_prep_par_{B}_{T_max}_{H}_{H_kv}_{kv_len}_{window}_{q_stride}_{q_off}_{k_stride}_{k_off}_{v_stride}_{v_off}_{int(has_taps)}{kvb_sfx}{fp8_sfx}"

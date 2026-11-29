@@ -812,7 +812,7 @@ class FFNBlock:
       lg_p = logits if isinstance(T, int) else logits.pad_to(logits.max_shape)
       b_f32 = getattr(self, '_exp_bias_f32', None)
       if b_f32 is None and bias is not None: b_f32 = bias.float().contiguous()
-      if self.config.expert_gate_up and self.config.situ is not None and 2 <= M_max <= 64 and gu_tm is not None and gu_tm == dn_tm:
+      if self.config.expert_gate_up and self.config.situ is not None and 2 <= M_max <= 64 and gu_tm is not None and gu_tm == dn_tm and getenv("FUSE_ROUTER_GS", 0):
         is_sd = (B_m > 1 and getattr(self, '_pos_buf', None) is not None)
         gs_pb = getattr(self, '_pos_buf', None) if ((B_m == 1 and Tm_m > 1) or is_sd) else None
         sel_p, probs_p, ss, tm, tc, mt = cuda_moe_router_topk_group_sort(
