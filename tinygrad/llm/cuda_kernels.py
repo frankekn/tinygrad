@@ -1443,7 +1443,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     float* __restrict__ state,
     const float* __restrict__ x,
     const float* __restrict__ w,
-    const int* __restrict__ pos_buf{taps_param}{res_param}) {{
+    const int* __restrict__ pos_buf{taps_param}{res_param}{hist_param}) {{
   constexpr int B_SZ = {B};
   constexpr int T_MAX = {T_max};
   constexpr int C = {C};
@@ -1482,11 +1482,13 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   float s1 = (pos == 0) ? 0.0f : state[sb + 1 * C];
   float s2 = (pos == 0) ? 0.0f : state[sb + 2 * C];
   int hkv = c / HD;
+  {hist_init}
 
   for (int t = 0; t < n_tok; t++) {{
     unsigned long long bt = (unsigned long long)b * T_MAX + t;
     unsigned long long xidx = bt * C + c;
     float xv = x[xidx];
+    {hist_step}
     {taps_load}
     float cv = (w0 + t0) * s0 + (w1 + t1) * s1 + (w2 + t2) * s2 + (w3 + t3) * xv;
     float out_val = (xv + cv) * INV_SQRT;
@@ -1646,7 +1648,7 @@ def cuda_short_conv_step(state:Tensor, x:Tensor, weight_f32:Tensor, pos_buf:Tens
     extra.append(_as_contig(res_last, dtypes.float32))
 
   b_sfx = f"_b{B}" if B > 1 else ""
-  if T_max > 1:
+  if T_max > 16:
     tile_t = 16
     g1 = ceildiv(T_max, tile_t)
     name_a = f"cuda_short_conv_par_{T_max}_{C}_{int(has_taps)}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}"
@@ -1684,10 +1686,17 @@ def cuda_short_conv_step(state:Tensor, x:Tensor, weight_f32:Tensor, pos_buf:Tens
     res_b = res_a[1].custom_kernel(res_a[0], x_c, pos_buf, *hist_extra, fxn=fxn_b)
     return res_b[1]
 
-  name = f"cuda_short_conv_{T_max}_{C}_{int(has_taps)}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}"
+  has_hist = conv_hist is not None and 1 < T_max <= 16
+  hist_len = int(conv_hist.shape[1]) if (has_hist and conv_hist is not None) else 11
+  hist_param = ",\n    float* __restrict__ conv_hist" if has_hist else ""
+  hist_init = (f"unsigned long long hb = (unsigned long long)kv_b * {hist_len} * C + c;\n"
+               "  conv_hist[hb + 0 * C] = s0; conv_hist[hb + 1 * C] = s1; conv_hist[hb + 2 * C] = s2;") if has_hist else ""
+  hist_step = "conv_hist[hb + (3 + t) * C] = xv;" if has_hist else ""
+  name = f"cuda_short_conv_{T_max}_{C}_{int(has_taps)}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}" + (f"_h{hist_len}" if has_hist else "")
   src = _SHORT_CONV_SRC_TMPL.format(
     name=name, B=B, T_max=T_max, C=C, H_kv=n_kv_heads, inv_sqrt=repr(inv_sqrt),
-    taps_param=taps_param, res_param=res_param, taps_load=taps_load, out_store=out_store,
+    taps_param=taps_param, res_param=res_param, hist_param=hist_param, hist_init=hist_init, hist_step=hist_step,
+    taps_load=taps_load, out_store=out_store,
     has_res=int(has_res), n_in=n_in, n_out=n_out, n_copy=n_copy, new_blk=int(new_block))
   lib = _compile_cuda(dev, name, src)
 
@@ -1698,7 +1707,8 @@ def cuda_short_conv_step(state:Tensor, x:Tensor, weight_f32:Tensor, pos_buf:Tens
     sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
 
-  return out.custom_kernel(state, x_c, weight_f32, pos_buf, *extra, fxn=fxn)[0]
+  hist_extra = [conv_hist] if has_hist and conv_hist is not None else []
+  return out.custom_kernel(state, x_c, weight_f32, pos_buf, *extra, *hist_extra, fxn=fxn)[0]
 
 _MOE_SUM_CONV_SRC_TMPL = """
 extern "C" __global__ void __launch_bounds__(256) {name}(
@@ -1707,7 +1717,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     const float* __restrict__ x_down,
     const float* __restrict__ probs,
     const float* __restrict__ w,
-    const int* __restrict__ pos_buf{res_param}) {{
+    const int* __restrict__ pos_buf{res_param}{hist_param}) {{
   constexpr int B_SZ = {B};
   constexpr int T_MAX = {T_max};
   constexpr int K = {K};
@@ -1744,6 +1754,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   float s0 = (pos == 0) ? 0.0f : state[sb + 0 * C];
   float s1 = (pos == 0) ? 0.0f : state[sb + 1 * C];
   float s2 = (pos == 0) ? 0.0f : state[sb + 2 * C];
+  {hist_init}
 
   for (int t = 0; t < n_tok; t++) {{
     unsigned long long bt = (unsigned long long)b * T_MAX + t;
@@ -1752,6 +1763,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     for (int k = 0; k < K; k++) {{
       xv = fmaf(x_down[(bt * K + k) * C + c], probs[bt * K + k], xv);
     }}
+    {hist_step}
     float cv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * xv;
     float out_val = (xv + cv) * INV_SQRT;
     {out_store}
@@ -1905,7 +1917,7 @@ def cuda_moe_weighted_sum_conv(x_down:Tensor, probs:Tensor, state:Tensor, weight
   elif has_rl and res_last is not None: extra.append(_as_contig(res_last, dtypes.float32))
 
   b_sfx = f"_b{B}" if B > 1 else ""
-  if T_max > 1:
+  if T_max > 16:
     tile_t = 16
     g1 = ceildiv(T_max, tile_t)
     name_a = f"cuda_moe_sum_conv_par_{T_max}_{K}_{C}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}"
@@ -1955,10 +1967,17 @@ def cuda_moe_weighted_sum_conv(x_down:Tensor, probs:Tensor, state:Tensor, weight
     res_b = res_a[1].custom_kernel(res_a[0], xd_c, pr_c, pos_buf, *hist_extra, fxn=fxn_b)
     return res_b[1]
 
-  name = f"cuda_moe_sum_conv_{T_max}_{K}_{C}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}"
+  has_hist = conv_hist is not None and 1 < T_max <= 16
+  hist_len = int(conv_hist.shape[1]) if (has_hist and conv_hist is not None) else 11
+  hist_param = ",\n    float* __restrict__ conv_hist" if has_hist else ""
+  hist_init = (f"unsigned long long hb = (unsigned long long)kv_b * {hist_len} * C + c;\n"
+               "  conv_hist[hb + 0 * C] = s0; conv_hist[hb + 1 * C] = s1; conv_hist[hb + 2 * C] = s2;") if has_hist else ""
+  hist_step = "conv_hist[hb + (3 + t) * C] = xv;" if has_hist else ""
+  name = f"cuda_moe_sum_conv_{T_max}_{K}_{C}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}" + (f"_h{hist_len}" if has_hist else "")
   src = _MOE_SUM_CONV_SRC_TMPL.format(
     name=name, B=B, T_max=T_max, K=K, C=C, inv_sqrt=repr(1.0 / math.sqrt(5.0)),
-    res_param=res_param, out_store=out_store, has_res=int(has_res), n_in=n_in, n_out=n_out, n_copy=n_copy, new_blk=int(new_block))
+    res_param=res_param, hist_param=hist_param, hist_init=hist_init, hist_step=hist_step,
+    out_store=out_store, has_res=int(has_res), n_in=n_in, n_out=n_out, n_copy=n_copy, new_blk=int(new_block))
   lib = _compile_cuda(dev, name, src)
 
   def fxn(*uops:UOp) -> UOp:
@@ -1968,7 +1987,8 @@ def cuda_moe_weighted_sum_conv(x_down:Tensor, probs:Tensor, state:Tensor, weight
     sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
 
-  return out.custom_kernel(state, xd_c, pr_c, weight_f32, pos_buf, *extra, fxn=fxn)[0]
+  hist_extra = [conv_hist] if has_hist and conv_hist is not None else []
+  return out.custom_kernel(state, xd_c, pr_c, weight_f32, pos_buf, *extra, *hist_extra, fxn=fxn)[0]
 
 _F4_TO_H4_HELPER = """
 #include <cuda_fp16.h>
@@ -3258,7 +3278,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
     const float* __restrict__ q_clip_w,
     const float* __restrict__ k_conv_w,
     const float* __restrict__ v_conv_w,
-    const int* __restrict__ pos_buf{taps_params}{kvsc_param}) {{
+    const int* __restrict__ pos_buf{taps_params}{kvsc_param}{hist_param}) {{
   constexpr int B_SZ = {B};
   constexpr int KV_B = {kv_b};
   constexpr int T_MAX = {T_max};
@@ -3324,11 +3344,13 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
     float s0 = (pos0 == 0) ? 0.0f : k_state[sb + 0 * C];
     float s1 = (pos0 == 0) ? 0.0f : k_state[sb + 1 * C];
     float s2 = (pos0 == 0) ? 0.0f : k_state[sb + 2 * C];
+    {k_hist_init}
     for (int t = 0; t < n_tok; t++) {{
       int p = pos0 + t;
       int slot = (WINDOW > 0) ? (p % KV_LEN) : p;
       unsigned long long kidx = ((unsigned long long)b * T_MAX + t) * K_STRIDE + K_OFF + c;
       float xv = k_in[kidx];
+      {k_hist_step}
       {ktaps_load}
       float kc = (xv + (w0 + t0) * s0 + (w1 + t1) * s1 + (w2 + t2) * s2 + (w3 + t3) * xv) * INV_SQRT;
       s0 = s1; s1 = s2; s2 = xv;
@@ -3353,11 +3375,13 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
     float s0 = (pos0 == 0) ? 0.0f : v_state[sb + 0 * C];
     float s1 = (pos0 == 0) ? 0.0f : v_state[sb + 1 * C];
     float s2 = (pos0 == 0) ? 0.0f : v_state[sb + 2 * C];
+    {v_hist_init}
     for (int t = 0; t < n_tok; t++) {{
       int p = pos0 + t;
       int slot = (WINDOW > 0) ? (p % KV_LEN) : p;
       unsigned long long vidx = ((unsigned long long)b * T_MAX + t) * V_STRIDE + V_OFF + c;
       float xv = v_in[vidx];
+      {v_hist_step}
       {vtaps_load}
       float vc = (xv + (w0 + t0) * s0 + (w1 + t1) * s1 + (w2 + t2) * s2 + (w3 + t3) * xv) * INV_SQRT;
       s0 = s1; s1 = s2; s2 = xv;
@@ -3621,7 +3645,7 @@ def cuda_rel_kv_prep(q_in:Tensor, k_in:Tensor, v_in:Tensor,
   kvb_sfx = f"_kvb{kv_b_dim}" if kv_b_dim != B else ""
   fp8_sfx = "_fp8" if kv_fp8 else ""
   b_sfx = f"_b{B}" if B > 1 else ""
-  if T_max > 1:
+  if T_max > 16:
     tile_t = 16
     g1 = ceildiv(T_max, tile_t)
     name_a = f"cuda_rel_kv_prep_par_{B}_{T_max}_{H}_{H_kv}_{kv_len}_{window}_{q_stride}_{q_off}_{k_stride}_{k_off}_{v_stride}_{v_off}_{int(has_taps)}{kvb_sfx}{fp8_sfx}"
@@ -3668,9 +3692,20 @@ def cuda_rel_kv_prep(q_in:Tensor, k_in:Tensor, v_in:Tensor,
     if kv_fp8: kv_out._kv_scale_after = res_a[-1]
     return res_b[2], kv_out
 
-  name = f"cuda_rel_kv_prep_{B}_{T_max}_{H}_{H_kv}_{kv_len}_{window}_{q_stride}_{q_off}_{k_stride}_{k_off}_{v_stride}_{v_off}_{int(has_taps)}{kvb_sfx}{fp8_sfx}"
+  has_hist = k_hist is not None and v_hist is not None and 1 < T_max <= 16
+  hist_len = int(k_hist.shape[1]) if (has_hist and k_hist is not None) else 11
+  hist_param = ",\n    float* __restrict__ k_hist,\n    float* __restrict__ v_hist" if has_hist else ""
+  k_hist_init = (f"unsigned long long khb = (unsigned long long)kv_b * {hist_len} * C + c;\n"
+                 "    k_hist[khb + 0 * C] = s0; k_hist[khb + 1 * C] = s1; k_hist[khb + 2 * C] = s2;") if has_hist else ""
+  k_hist_step = "k_hist[khb + (3 + t) * C] = xv;" if has_hist else ""
+  v_hist_init = (f"unsigned long long vhb = (unsigned long long)kv_b * {hist_len} * C + c;\n"
+                 "    v_hist[vhb + 0 * C] = s0; v_hist[vhb + 1 * C] = s1; v_hist[vhb + 2 * C] = s2;") if has_hist else ""
+  v_hist_step = "v_hist[vhb + (3 + t) * C] = xv;" if has_hist else ""
+  name = f"cuda_rel_kv_prep_{B}_{T_max}_{H}_{H_kv}_{kv_len}_{window}_{q_stride}_{q_off}_{k_stride}_{k_off}_{v_stride}_{v_off}_{int(has_taps)}{kvb_sfx}{fp8_sfx}" + (f"_h{hist_len}" if has_hist else "")
   src = _REL_KV_PREP_SRC_TMPL.format(
-    fp8_header=fp8_header, kv_ct=kv_ct, kvsc_param=kvsc_param, k_store=k_store, v_store=v_store,
+    fp8_header=fp8_header, kv_ct=kv_ct, kvsc_param=kvsc_param, hist_param=hist_param,
+    k_hist_init=k_hist_init, k_hist_step=k_hist_step, v_hist_init=v_hist_init, v_hist_step=v_hist_step,
+    k_store=k_store, v_store=v_store,
     name=name, B=B, kv_b=kv_b_dim, T_max=T_max, H=H, H_kv=H_kv, kv_len=kv_len, window=window,
     q_stride=q_stride, q_off=q_off, k_stride=k_stride, k_off=k_off, v_stride=v_stride, v_off=v_off,
     qk_clip=repr(float(qk_clip)), norm_eps=repr(float(norm_eps)), log_alpha=repr(float(log_alpha)),
@@ -3683,10 +3718,12 @@ def cuda_rel_kv_prep(q_in:Tensor, k_in:Tensor, v_in:Tensor,
     gidx1 = UOp.special(B, "gidx1")
     sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+  hist_extra = [k_hist, v_hist] if has_hist and k_hist is not None and v_hist is not None else []
+  kvsc_idx = 11 + len(extra_taps)
   res = q_out.custom_kernel(cache_kv, k_state, v_state, qi_c, ki_c, vi_c,
-                            q_clip_f32, k_conv_w_f32, v_conv_w_f32, pos_buf, *extra_taps, *extra_kvsc, fxn=fxn)
+                            q_clip_f32, k_conv_w_f32, v_conv_w_f32, pos_buf, *extra_taps, *extra_kvsc, *hist_extra, fxn=fxn)
   kv_out = res[1]
-  if kv_fp8: kv_out._kv_scale_after = res[-1]
+  if kv_fp8: kv_out._kv_scale_after = res[kvsc_idx]
   return res[0], kv_out
 
 _REL_FLASH_SPLIT_SRC_TMPL = """
@@ -5752,8 +5789,8 @@ def cuda_rel_flash_attn(q_in:Tensor, cache_kv:Tensor, rel_in:Tensor, rel_clip_f3
     pf_k_load = "kv4 = k_base[(unsigned long long)slot * 16 + c8];"
     pf_v_load = "vv4 = v_base[(unsigned long long)slot * 16 + c8];"
 
-  # Prefill FP16/MXFP8 Tensor Core tiled path (T_max >= 16)
-  if T_max >= 16 and sink_in is not None:
+  # Prefill FP16/MXFP8 Tensor Core tiled path (B == 1, T_max > 16; verify T_max <= 16 uses multi-slot split-K path below)
+  if B == 1 and T_max > 16 and sink_in is not None:
     sink_c = rel_c if sink_in is rel_in else _as_contig(sink_in, dtypes.float32)
     out_f16 = int(out_dtype == dtypes.half)
     out_ct = "__half" if out_f16 else "float"
@@ -6655,6 +6692,203 @@ def cuda_moe_group_sort(sel:Tensor, E:int, tile_m:int, pos_buf:Tensor|None=None,
 
   res = sorted_slots.custom_kernel(tile_meta, tile_count, sel_c, *extra, fxn=fxn)
   return res[0], res[1], res[2], max_tiles
+
+
+_MOE_ROUTER_TOPK_GROUP_SORT_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    int* __restrict__ out_sel,
+    float* __restrict__ out_probs,
+    int* __restrict__ sorted_slots,
+    int* __restrict__ tile_meta,
+    int* __restrict__ tile_count,
+    const float* __restrict__ logits{bias_param}{pb_param}) {{
+  constexpr int M_ROWS = {M};
+  constexpr int E = {E};
+  constexpr int K = {K};
+  constexpr int TILE_M = {tile_m};
+  constexpr int T_MAX = {t_max};
+  constexpr int SLOT_STRIDE = {slot_stride};
+  constexpr float ROUTED_SCALE = {routed_scale}f;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int m_valid = {m_valid_expr};
+
+  __shared__ int sh_cnt[128];
+  __shared__ int sh_cur[128];
+  __shared__ int sh_wsum[4];
+  __shared__ int sh_tsum[4];
+  __shared__ float sh_ps[8][16];
+
+  if (tid < 128) sh_cnt[tid] = 0;
+  __syncthreads();
+
+  for (int r = warp; r < m_valid; r += 8) {{
+    {row_skip_stmt}
+    const float* row_lg = logits + (unsigned long long)r * E;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float rs0 = -1e38f, rs1 = -1e38f, rs2 = -1e38f, rs3 = -1e38f;
+    unsigned int alive = 0u;
+    int e0 = lane;
+    if (e0 < E) {{ s0 = 1.0f / (1.0f + expf(-row_lg[e0])); rs0 = {rs_e0}; alive |= 1u; }}
+    int e1 = lane + 32;
+    if (e1 < E) {{ s1 = 1.0f / (1.0f + expf(-row_lg[e1])); rs1 = {rs_e1}; alive |= 2u; }}
+    int e2 = lane + 64;
+    if (e2 < E) {{ s2 = 1.0f / (1.0f + expf(-row_lg[e2])); rs2 = {rs_e2}; alive |= 4u; }}
+    int e3 = lane + 96;
+    if (e3 < E) {{ s3 = 1.0f / (1.0f + expf(-row_lg[e3])); rs3 = {rs_e3}; alive |= 8u; }}
+
+    float sum_s = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < K; j++) {{
+      float bv = -1e38f;
+      int bi = E;
+      float bs = 0.0f;
+      if ((alive & 1u) && rs0 > bv) {{ bv = rs0; bi = e0; bs = s0; }}
+      if ((alive & 2u) && rs1 > bv) {{ bv = rs1; bi = e1; bs = s1; }}
+      if ((alive & 4u) && rs2 > bv) {{ bv = rs2; bi = e2; bs = s2; }}
+      if ((alive & 8u) && rs3 > bv) {{ bv = rs3; bi = e3; bs = s3; }}
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {{
+        float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        int oi = __shfl_down_sync(0xffffffffu, bi, off);
+        float os = __shfl_down_sync(0xffffffffu, bs, off);
+        if (ov > bv || (ov == bv && oi < bi)) {{ bv = ov; bi = oi; bs = os; }}
+      }}
+      int win = __shfl_sync(0xffffffffu, bi, 0);
+      if (win == e0) alive &= ~1u;
+      else if (win == e1) alive &= ~2u;
+      else if (win == e2) alive &= ~4u;
+      else if (win == e3) alive &= ~8u;
+      if (lane == 0) {{
+        int dst = K - 1 - j;
+        out_sel[(unsigned long long)r * K + dst] = win;
+        sh_ps[warp][dst] = bs;
+        sum_s += bs;
+        if (win >= 0 && win < E) atomicAdd(&sh_cnt[win], 1);
+      }}
+    }}
+    if (lane == 0) {{
+      float inv_sum = ROUTED_SCALE / sum_s;
+      #pragma unroll
+      for (int j = 0; j < K; j++) {{
+        out_probs[(unsigned long long)r * K + j] = sh_ps[warp][j] * inv_sum;
+      }}
+    }}
+  }}
+  __syncthreads();
+
+  int c_e = (tid < E) ? sh_cnt[tid] : 0;
+  int nt_e = (c_e + TILE_M - 1) / TILE_M;
+  int inc_c = c_e;
+  int inc_t = nt_e;
+  if (tid < 128) {{
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {{
+      int vc = __shfl_up_sync(0xffffffffu, inc_c, d);
+      int vt = __shfl_up_sync(0xffffffffu, inc_t, d);
+      if ((tid & 31) >= d) {{ inc_c += vc; inc_t += vt; }}
+    }}
+    if ((tid & 31) == 31) {{
+      sh_wsum[tid >> 5] = inc_c;
+      sh_tsum[tid >> 5] = inc_t;
+    }}
+  }}
+  __syncthreads();
+
+  if (tid == 0) {{
+    int sc = 0, st = 0;
+    for (int w = 0; w < 4; w++) {{
+      int wc = sh_wsum[w], wt = sh_tsum[w];
+      sh_wsum[w] = sc;
+      sh_tsum[w] = st;
+      sc += wc;
+      st += wt;
+    }}
+    tile_count[0] = st;
+  }}
+  __syncthreads();
+
+  if (tid < E) {{
+    int off_e = sh_wsum[tid >> 5] + inc_c - c_e;
+    int toff_e = sh_tsum[tid >> 5] + inc_t - nt_e;
+    sh_cur[tid] = off_e;
+    for (int k = 0; k < nt_e; k++) {{
+      int p = k * TILE_M;
+      int take = c_e - p;
+      if (take > TILE_M) take = TILE_M;
+      int tm_i = toff_e + k;
+      tile_meta[tm_i * 3 + 0] = tid;
+      tile_meta[tm_i * 3 + 1] = off_e + p;
+      tile_meta[tm_i * 3 + 2] = take;
+    }}
+  }}
+  __syncthreads();
+
+  int r_valid = m_valid * K;
+  for (int i = tid; i < r_valid; i += 256) {{
+    {slot_skip_stmt}
+    int eid = out_sel[i];
+    if (eid >= 0 && eid < E) {{
+      int pos = atomicAdd(&sh_cur[eid], 1);
+      sorted_slots[pos] = i;
+    }}
+  }}
+}}
+"""
+
+
+def cuda_moe_router_topk_group_sort(logits:Tensor, bias:Tensor|None, k:int, routed_scale:float, tile_m:int,
+                                    pos_buf:Tensor|None=None, slot_mask:bool=False) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, int]:
+  E = int(logits.shape[-1])
+  B, T = int(logits.shape[0]), int(logits.shape[1])
+  M = B * T
+  R = M * k
+  assert E <= 128 and k <= 16 and M <= 64
+  dev = logits.device
+  assert isinstance(dev, str)
+  max_tiles = min(R, E) + (R // tile_m)
+  has_bias = bias is not None
+  pb_mode = 0 if pos_buf is None else (2 if slot_mask else 1)
+  has_pb = pb_mode != 0
+  s_stride = T * k
+  ss_sfx = f"_t{T}" if pb_mode == 2 else ""
+  name = f"cuda_moe_router_gs_{M}_{E}_{k}_{tile_m}_{int(has_bias)}_{pb_mode}{ss_sfx}"
+  bias_param = ",\n    const float* __restrict__ bias" if has_bias else ""
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  m_valid_expr = "min(M_ROWS, pos_buf[1])" if pb_mode == 1 else "M_ROWS"
+  row_skip_stmt = "if (pos_buf[3] != 0 && pos_buf[4 + (r / T_MAX)] < 0) continue;" if pb_mode == 2 else ""
+  slot_skip_stmt = "if (pos_buf[3] != 0 && pos_buf[4 + (i / SLOT_STRIDE)] < 0) continue;" if pb_mode == 2 else ""
+  rs_e0 = "s0 + bias[e0]" if has_bias else "s0"
+  rs_e1 = "s1 + bias[e1]" if has_bias else "s1"
+  rs_e2 = "s2 + bias[e2]" if has_bias else "s2"
+  rs_e3 = "s3 + bias[e3]" if has_bias else "s3"
+  src = _MOE_ROUTER_TOPK_GROUP_SORT_TMPL.format(
+    name=name, M=M, E=E, K=k, tile_m=tile_m, t_max=T, slot_stride=s_stride, routed_scale=repr(float(routed_scale)),
+    bias_param=bias_param, pb_param=pb_param, m_valid_expr=m_valid_expr,
+    row_skip_stmt=row_skip_stmt, slot_skip_stmt=slot_skip_stmt,
+    rs_e0=rs_e0, rs_e1=rs_e1, rs_e2=rs_e2, rs_e3=rs_e3)
+  lib = _compile_cuda(dev, name, src)
+  est = Estimates(ops=M * E * (k + 4) + R * 4 + E * 4, mem=M * E * 4 + (R * 4 + max_tiles * 3) * 4)
+  logits_c = _as_contig(logits, dtypes.float32).reshape(M, E)
+  out_sel = Tensor.empty((R,), dtype=dtypes.int32, device=dev)
+  out_probs = Tensor.empty((R,), dtype=dtypes.float32, device=dev)
+  sorted_slots = Tensor.empty((R,), dtype=dtypes.int32, device=dev)
+  tile_meta = Tensor.empty((max_tiles, 3), dtype=dtypes.int32, device=dev)
+  tile_count = Tensor.empty((1,), dtype=dtypes.int32, device=dev)
+  extra: list[Tensor] = []
+  if has_bias and bias is not None: extra.append(bias)
+  if has_pb and pos_buf is not None: extra.append(pos_buf)
+
+  def fxn(*uops:UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(1, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = out_sel.custom_kernel(out_probs, sorted_slots, tile_meta, tile_count, logits_c, *extra, fxn=fxn)
+  return res[0].reshape(B, T, k), res[1].reshape(B, T, k), res[2], res[3], res[4], max_tiles
 
 _MOE_NVFP4_GROUPED_TMPL = """
 __device__ __forceinline__ float g_decode_e4m3(unsigned int e) {{

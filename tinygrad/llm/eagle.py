@@ -28,6 +28,7 @@ def _u64_to_i32_pair(v:int) -> tuple[int, int]:
 
 class TinyEagleDrafter:
   """TinyGrad-native 1-layer EAGLE-3 autoregressive drafter with compact 32k FP8 head & lossless rejection sampling."""
+  end_of_prompt_ring_lag: int = 1
   def __init__(self, target, weights:dict[str, Tensor], cfg:dict):
     self.target = target
     assert target._pos_buf is not None, "target must have CUDA fast path enabled"
@@ -40,7 +41,9 @@ class TinyEagleDrafter:
     self.theta: float = float(cfg.get("rope_theta", 1000000.0))
     self.cap: float = float(cfg.get("logit_softcap", target.config.logit_softcap))
     self.default_t_ver: int = int(getenv("EAGLE_TVER", int(cfg.get("default_t_ver", 12))))
+    self.adaptive: bool = bool(getenv("EAGLE_ADAPTIVE", 1))
     self._step_ms_by_b: dict[int, dict[int, float]] = {}
+    self._p_acc_ema: list[float] = [0.72] * self.max_batch
     assert self.hidden_size == int(target.config.dim) == 2304
     assert self.draft_vocab % 2048 == 0 and self.draft_vocab // 2048 <= 16
     dev = self.device
@@ -96,6 +99,7 @@ class TinyEagleDrafter:
     self._ingest_pf_jits: dict[int, TinyJit] = {}
     self._ingest_pf_meta = Tensor.zeros(4, dtype=dtypes.int32, device=dev).realize()
     self._ingest_pf_h_meta = (ctypes.c_int32 * 4)()
+    self._ingest_one_state = None
     self._ingest_b_states: dict[tuple[int, int], tuple] = {}
     self.use_rejection_sampling: bool = True
     self._last_cand_bufs: tuple[Tensor, Tensor] | None = None
@@ -140,16 +144,64 @@ class TinyEagleDrafter:
   def reset_slot(self, slot_id:int) -> None:
     self.ring_from[slot_id] = 0
     self.ring_end[slot_id] = 0
+    self._p_acc_ema[slot_id] = 0.72
 
-  def make_prefill_on_taps(self, slot_id:int, prompt_ids:list[int]):
+  def make_prefill_on_taps(self, slot_id:int, prompt_ids:list[int], cut_points:list[int]|None=None):
     L = len(prompt_ids)
+    cut_set = set(cut_points or ())
     def _cb(tb:Tensor, sp:int, nt:int):
-      is_final = (sp + nt >= L)
-      if is_final:
-        self.ingest_taps(slot_id, tb, sp, nt, tokens_next=prompt_ids[sp + 1:L], src_batch_idx=0, include_last_in_ring=False)
+      end_p = sp + nt
+      is_boundary = (end_p >= L) or (end_p in cut_set)
+      if is_boundary:
+        self.ingest_taps(slot_id, tb, sp, nt, tokens_next=prompt_ids[sp + 1:end_p], src_batch_idx=0, include_last_in_ring=False)
       else:
-        self.ingest_taps(slot_id, tb, sp, nt, tokens_next=prompt_ids[sp + 1:sp + nt + 1], src_batch_idx=0, include_last_in_ring=True)
+        self.ingest_taps(slot_id, tb, sp, nt, tokens_next=prompt_ids[sp + 1:end_p + 1], src_batch_idx=0, include_last_in_ring=True)
     return _cb
+
+  def _ensure_ingest_one_state(self):
+    if self._ingest_one_state is None:
+      dev = self.device
+      D = self.hidden_size
+      h_in = Tensor.zeros(1, D, dtype=dtypes.float32, device=dev).realize()
+      tok_in = Tensor.zeros(1, dtype=dtypes.int32, device=dev).realize()
+      meta_in = Tensor.zeros(4, dtype=dtypes.int32, device=dev).realize()
+      h_tok = (ctypes.c_int32 * 1)()
+      h_meta = (ctypes.c_int32 * 4)()
+      @TinyJit
+      def _jit_ing1():
+        emb = self.target.token_embd(tok_in).float()
+        eh = cuda_eagle_eh_fuse(emb, h_in, self.enorm, self.hnorm, self.eps)
+        x = self._fp8_mm(self.eh_fp8, self.eh_scale, eh, 1, D, 2 * D)
+        y = cuda_rmsnorm(x, self.in_norm, self.eps)
+        kv = self._fp8_mm(self.kv_fp8, self.kv_scale, y, 1, 2048, D)
+        ring = cuda_eagle_kv_ingest(kv, self.k_norm, self.ring_bf16, meta_in, max_t=1, n_slots=1, batched=False, eps=self.eps, theta=self.theta)
+        Tensor.realize(ring)
+      g1 = GenericCUDAGraph(dev, _jit_ing1)
+      self._ingest_one_state = (g1, h_in, tok_in, meta_in, h_tok, h_meta)
+    return self._ingest_one_state
+
+  def ingest_pending_last_h(self, slot_id:int, pos:int, next_tok:int) -> None:
+    """Pair saved last_h[slot_id] (at ring position pos) with next_tok to advance ring_end from pos to pos+1."""
+    assert self.ring_end[slot_id] == pos, f"TinyEagle ring_end={self.ring_end[slot_id]} != pos={pos}"
+    g1, h_in, tok_in, meta_in, h_tok, h_meta = self._ensure_ingest_one_state()
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+    dev = Device[self.device]
+    stream = dev.streams[0]
+    def _ptr(t:Tensor) -> int:
+      p = t.uop.buffer._buf
+      return int(p.value) if hasattr(p, 'value') else int(p)
+    D_bytes = self.hidden_size * 4
+    h_tok[0] = int(next_tok)
+    h_meta[0], h_meta[1], h_meta[2], h_meta[3] = int(slot_id), int(pos), 1, 0
+    check(cuda.cuCtxSetCurrent(dev.context))
+    check(cuda.cuMemcpyDtoDAsync_v2(_ptr(h_in), _ptr(self.last_h) + slot_id * D_bytes, D_bytes, stream))
+    check(cuda.cuMemcpyHtoDAsync_v2(_ptr(tok_in), ctypes.addressof(h_tok), 4, stream))
+    check(cuda.cuMemcpyHtoDAsync_v2(_ptr(meta_in), ctypes.addressof(h_meta), 16, stream))
+    g1.run()
+    self.ring_end[slot_id] = pos + 1
+    if self.ring_end[slot_id] - self.ring_from[slot_id] > EAGLE_WIN:
+      self.ring_from[slot_id] = self.ring_end[slot_id] - EAGLE_WIN
 
   @property
   def ckpt_ring_bytes(self) -> int:
@@ -430,7 +482,19 @@ class TinyEagleDrafter:
                              max_emits:list[int]|None=None) -> tuple[list[list[int]], list[int], list[int], list[int], dict[str, float]|None]:
     dev = Device[self.device]
     B_cur = len(slot_ids)
-    tv = int(t_ver or self.default_t_ver)
+    if t_ver is not None:
+      tv = int(t_ver)
+    elif self.adaptive and B_cur in self._step_ms_by_b:
+      step_ms_map = self._step_ms_by_b[B_cur]
+      cands = tuple(k for k in (4, 8, 12, 16) if k <= self.default_t_ver and k in step_ms_map)
+      if cands:
+        kv_ms = max(anchors) * (0.00012 * B_cur)
+        ps = [self._p_acc_ema[s] for s in slot_ids]
+        tv = max(cands, key=lambda k: sum((1.0 - (p ** k)) / max(1.0 - p, 1e-4) for p in ps) / max(step_ms_map[k] + kv_ms, 1.0))
+      else:
+        tv = self.default_t_ver
+    else:
+      tv = self.default_t_ver
     t0 = time.perf_counter() if profile else 0.0
     walks = self.draft_blocks(slot_ids, pending_toks, anchors, temps, seeds, t_ver=tv)
     t1 = time.perf_counter() if profile else 0.0
@@ -449,9 +513,14 @@ class TinyEagleDrafter:
       w = walks[i]
       tout = target_outs[i]
       acc = 0
+      hit_stop = False
       while acc < max_acc and tout[acc] == w[acc + 1]:
-        if eos_ids is not None and w[acc + 1] in eos_ids: break
-        if max_emits is not None and acc + 1 >= max_emits[i]: break
+        if eos_ids is not None and w[acc + 1] in eos_ids:
+          hit_stop = True
+          break
+        if max_emits is not None and acc + 1 >= max_emits[i]:
+          hit_stop = True
+          break
         acc += 1
       nk = acc + 1
       bonus = tout[acc]
@@ -459,6 +528,10 @@ class TinyEagleDrafter:
       new_pendings.append(bonus)
       new_positions.append(anchors[i] + nk)
       n_keeps.append(nk)
+      if not hit_stop:
+        p_step = (acc / (acc + 1.0)) if acc < max_acc else min(0.95, (acc + 0.5) / (acc + 1.0))
+        s_i = slot_ids[i]
+        self._p_acc_ema[s_i] = 0.7 * self._p_acc_ema[s_i] + 0.3 * p_step
 
     self.target.rewind_conv_states(slot_ids, n_keeps, t_ver=tv)
     if profile: dev.synchronize()
@@ -478,8 +551,13 @@ class TinyEagleDrafter:
       }
     return emitted, new_pendings, new_positions, n_keeps, prof
 
-  def warmup(self, t_vers:tuple[int, ...]=(8, 12, 16)) -> None:
+  def warmup(self, t_vers:tuple[int, ...]=(4, 8, 12, 16)) -> None:
     dev = Device[self.device]
+    # Warm 1-token pending-last_h ingest CUDA Graph
+    for _ in range(3):
+      self.ring_from[0], self.ring_end[0] = 0, 0
+      self.ingest_pending_last_h(0, 0, 100)
+    self.reset_slot(0)
     # Warm prefill tap-capture JITs + prefill ingest JITs
     cs = getenv("CUDA_PREFILL_CHUNK", 1024)
     cs_small = getenv("CUDA_PREFILL_CHUNK_SMALL", 256)
@@ -500,26 +578,32 @@ class TinyEagleDrafter:
       for tv in t_vers:
         for _ in range(3):
           for s in bs: self.ring_from[s], self.ring_end[s] = 0, 1
-          _ = self.draft_blocks(bs, [0] * b_sz, [1] * b_sz, [1.0] * b_sz, [0] * b_sz, t_ver=tv)
+          _ = self.draft_blocks(bs, [100 + s for s in bs], [1] * b_sz, [1.0] * b_sz, [0] * b_sz, t_ver=tv)
         ci_src, cp_src = self._last_cand_bufs if self._last_cand_bufs is not None else (None, None)
         for _ in range(3):
+          blks = [[100 + s * 31 + t * 7 for t in range(tv)] for s in bs]
           _, taps_b = self.target.verify_step_slots(
-            bs, [[0] * tv for _ in bs], [1] * b_sz, [1.0] * b_sz, seeds=[0] * b_sz, t_ver=tv,
+            bs, blks, [1] * b_sz, [1.0] * b_sz, seeds=[0] * b_sz, t_ver=tv,
             cand_ids_src=ci_src, cand_probs_src=cp_src)
           self.target.rewind_conv_states(bs, [1] * b_sz, t_ver=tv)
-          self.ingest_taps_batch(bs, taps_b, [1] * b_sz, [1] * b_sz, emitted_toks=[[0] for _ in bs])
-        # Measure warmed CUDA-Graph step latency ("measure, don't guess")
-        dev.synchronize()
-        t0 = time.perf_counter()
-        for s in bs: self.ring_from[s], self.ring_end[s] = 0, 1
-        _ = self.draft_blocks(bs, [0] * b_sz, [1] * b_sz, [1.0] * b_sz, [0] * b_sz, t_ver=tv)
-        _, taps_b = self.target.verify_step_slots(
-          bs, [[0] * tv for _ in bs], [1] * b_sz, [1.0] * b_sz, seeds=[0] * b_sz, t_ver=tv,
-          cand_ids_src=ci_src, cand_probs_src=cp_src)
-        self.target.rewind_conv_states(bs, [1] * b_sz, t_ver=tv)
-        self.ingest_taps_batch(bs, taps_b, [1] * b_sz, [1] * b_sz, emitted_toks=[[0] for _ in bs])
-        dev.synchronize()
-        cal_map[tv] = round((time.perf_counter() - t0) * 1e3, 1)
+          self.ingest_taps_batch(bs, taps_b, [1] * b_sz, [1] * b_sz, emitted_toks=[[100 + s] for s in bs])
+        # Measure warmed CUDA-Graph step latency with diverse tokens (realistic MoE fanout, median of 3 reps)
+        samples: list[float] = []
+        for rep in range(3):
+          blks = [[100 + s * 31 + t * 7 + rep * 3 for t in range(tv)] for s in bs]
+          dev.synchronize()
+          t0 = time.perf_counter()
+          for s in bs: self.ring_from[s], self.ring_end[s] = 0, 1
+          _ = self.draft_blocks(bs, [100 + s + rep for s in bs], [1] * b_sz, [1.0] * b_sz, [0] * b_sz, t_ver=tv)
+          _, taps_b = self.target.verify_step_slots(
+            bs, blks, [1] * b_sz, [1.0] * b_sz, seeds=[0] * b_sz, t_ver=tv,
+            cand_ids_src=ci_src, cand_probs_src=cp_src)
+          self.target.rewind_conv_states(bs, [1] * b_sz, t_ver=tv)
+          self.ingest_taps_batch(bs, taps_b, [1] * b_sz, [1] * b_sz, emitted_toks=[[100 + s] for s in bs])
+          dev.synchronize()
+          samples.append((time.perf_counter() - t0) * 1e3)
+        samples.sort()
+        cal_map[tv] = round(samples[1], 1)
       self._step_ms_by_b[b_sz] = cal_map
     for s in range(self.max_batch): self.reset_slot(s)
     dev.synchronize()

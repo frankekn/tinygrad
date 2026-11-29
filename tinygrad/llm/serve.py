@@ -334,7 +334,8 @@ class PrefixCachePool:
       to_copy.append((ts, tl, b))
     self.model.save_checkpoint(slot_id, swa_buf, to_copy, swa_pos=L)
     df_buf, df_span = None, (0, 0)
-    if self.drafter is not None and self.drafter.ring_end[slot_id] == L and self.drafter.ring_end[slot_id] > self.drafter.ring_from[slot_id]:
+    lag = getattr(self.drafter, "end_of_prompt_ring_lag", 0) if self.drafter is not None else 0
+    if self.drafter is not None and self.drafter.ring_end[slot_id] in (L, L - lag) and self.drafter.ring_end[slot_id] > self.drafter.ring_from[slot_id]:
       df_buf = self._acquire_df(protected)
       if df_buf is not None:
         df_span = self.drafter.save_ring_ckpt(slot_id, df_buf)
@@ -347,7 +348,8 @@ class PrefixCachePool:
   def restore(self, slot_id:int, cp:Checkpoint, skip_full_toks:int=0) -> None:
     self.model.restore_checkpoint(slot_id, cp.swa_buf, [(b.tok_start, b.tok_len, b.buf) for b in cp.blocks], skip_full_toks=skip_full_toks, swa_pos=len(cp.tokens))
     if self.drafter is not None:
-      if cp.dflash_buf is not None and cp.dflash_span[1] == len(cp.tokens) and cp.dflash_span[1] > cp.dflash_span[0]:
+      lag = getattr(self.drafter, "end_of_prompt_ring_lag", 0)
+      if cp.dflash_buf is not None and cp.dflash_span[1] in (len(cp.tokens), len(cp.tokens) - lag) and cp.dflash_span[1] > cp.dflash_span[0]:
         self.drafter.restore_ring_ckpt(slot_id, cp.dflash_buf, cp.dflash_span[0], cp.dflash_span[1])
       else:
         self.drafter.reset_slot(slot_id)
@@ -654,8 +656,6 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         mode_str = "cold"
         on_taps = None
         try:
-          if self.drafter is not None:
-            on_taps = self.drafter.make_prefill_on_taps(s.slot_id, req.ids)
           if pool is not None:
             if restore_cp is not None:
               skip_full = min(_lcp(s.cached_tokens, restore_cp.tokens), len(restore_cp.tokens))
@@ -663,13 +663,22 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
               mode_str = f"pool@{reusable}"
             elif reusable > 0:
               mode_str = "live"
-            if self.drafter is not None and (reusable == 0 or self.drafter.ring_end[s.slot_id] != reusable):
-              self.drafter.reset_slot(s.slot_id)
+            if self.drafter is not None:
+              if (reusable > 0 and reusable < L and getattr(self.drafter, "end_of_prompt_ring_lag", 0) == 1
+                  and self.drafter.ring_end[s.slot_id] == reusable - 1):
+                self.drafter.ingest_pending_last_h(s.slot_id, reusable - 1, req.ids[reusable])
+              if reusable == 0 or self.drafter.ring_end[s.slot_id] != reusable:
+                self.drafter.reset_slot(s.slot_id)
             cuts = pool.compute_cut_points(req.ids, reusable, [p.ids for p in pending])
+            if self.drafter is not None:
+              on_taps = self.drafter.make_prefill_on_taps(s.slot_id, req.ids, cut_points=cuts)
             cur_parent: list[Checkpoint|None] = [restore_cp]
             def _on_cut(cut_pos:int) -> None:
               saved = pool.save(s.slot_id, req.ids[:cut_pos], parent_cp=cur_parent[0])
               if saved is not None: cur_parent[0] = saved
+              if (self.drafter is not None and getattr(self.drafter, "end_of_prompt_ring_lag", 0) == 1
+                  and cut_pos < L and self.drafter.ring_end[s.slot_id] == cut_pos - 1):
+                self.drafter.ingest_pending_last_h(s.slot_id, cut_pos - 1, req.ids[cut_pos])
             t_pf0 = time.perf_counter()
             first_tok = self.model.prefill_slot(req.ids, reusable, s.slot_id, temperature=req.temperature,
                                                 cut_points=cuts, on_cut=_on_cut, on_taps=on_taps, seed=s.seed)
@@ -686,8 +695,13 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
               mode_str = "snap"
             elif reusable > 0:
               mode_str = "live"
-            if self.drafter is not None and (need_snap_restore or reusable == 0 or self.drafter.ring_end[s.slot_id] != reusable):
-              self.drafter.reset_slot(s.slot_id)
+            if self.drafter is not None:
+              if (not need_snap_restore and reusable > 0 and reusable < L and getattr(self.drafter, "end_of_prompt_ring_lag", 0) == 1
+                  and self.drafter.ring_end[s.slot_id] == reusable - 1):
+                self.drafter.ingest_pending_last_h(s.slot_id, reusable - 1, req.ids[reusable])
+              if need_snap_restore or reusable == 0 or self.drafter.ring_end[s.slot_id] != reusable:
+                self.drafter.reset_slot(s.slot_id)
+              on_taps = self.drafter.make_prefill_on_taps(s.slot_id, req.ids)
             t_pf0 = time.perf_counter()
             first_tok = self.model.prefill_slot(req.ids, reusable, s.slot_id, temperature=req.temperature,
                                                 on_taps=on_taps, seed=s.seed)

@@ -13,7 +13,7 @@ from tinygrad.llm.cuda_kernels import (cuda_custom_kernels_supported, raw_native
                                        repack_nvfp4_to_soa, cuda_moe_nvfp4_gemv_soa,
                                        cuda_moe_nvfp4_grouped_soa, cuda_moe_nvfp4_grouped_tc_soa,
                                        cuda_dense_fp8_gemm_tc, cuda_dense_half_gemm_tc,
-                                       cuda_moe_group_sort, cuda_moe_router_topk, cuda_situ_act, cuda_short_conv_step,
+                                       cuda_moe_group_sort, cuda_moe_router_topk, cuda_moe_router_topk_group_sort, cuda_situ_act, cuda_short_conv_step,
                                        cuda_moe_weighted_sum_conv, cuda_attn_res_mix, cuda_rmsnorm,
                                        cuda_loop_ctrl_down, cuda_loop_ctrl_gate, cuda_rel_kv_prep,
                                        cuda_rel_flash_attn, cuda_sample_logits, cuda_verify_reject_sample, cuda_write_i32_buf,
@@ -790,13 +790,39 @@ class FFNBlock:
     T = x.shape[1]
     use_cuda_moe = (cuda_custom_kernels_supported(x.device) and x.uop.axis is None and self.config.expert_group_count <= 1
                     and not hasattr(self, 'ffn_gate_tid2eid') and self.config.num_experts <= 128)
+    B_m, Tm_m = int(x.shape[0]), int(T if isinstance(T, int) else x.max_shape[1])
+    M_max = B_m * Tm_m
+    pre_sorted = None
+    gu_tm: int|None = None
+    dn_tm: int|None = None
+    if self.config.expert_gate_up and self.config.situ is not None and use_cuda_moe and M_max >= 2 and self.config.num_experts <= 128:
+      gu, dn = self.ffn_gate_up_exps, self.ffn_down_exps
+      def _grp_tm(e:ExpertWeights, want_paired:bool) -> int|None:
+        if not e.use_custom_quant or e.weight.uop.axis is not None or e.weight_scale_inv is not None: return None
+        if getattr(e, '_nvfp4_q', None) is not None and getattr(e, '_nvfp4_sc', None) is not None and getattr(e, '_nvfp4_paired', False) == want_paired:
+          if M_max >= 512 and e.in_features % 64 == 0 and _supports_hw_fp4(e.weight.device): return 128
+          if M_max >= 16: return 16 if M_max <= 64 else 64
+          return 4 if (M_max <= 8 and e.in_features % 128 == 0 and e.in_features <= 4608) else 8
+        if e.fp8_weight is not None and e.fp8_scale is not None and e.in_features % 16 == 0:
+          if M_max >= 16 and e.in_features % 64 == 0: return 64
+          return 4 if M_max <= 4 else 8
+        return None
+      gu_tm, dn_tm = _grp_tm(gu, not hasattr(gu, 'bias')), _grp_tm(dn, False)
     if use_cuda_moe and gating == ExpertGating.SIGMOID and normalize_topk:
       lg_p = logits if isinstance(T, int) else logits.pad_to(logits.max_shape)
       b_f32 = getattr(self, '_exp_bias_f32', None)
       if b_f32 is None and bias is not None: b_f32 = bias.float().contiguous()
-      rk_pb = getattr(self, '_pos_buf', None) if (int(lg_p.shape[0]) == 1 and int(lg_p.shape[1]) > 1) else None
-      sel_p, probs_p = cuda_moe_router_topk(lg_p, b_f32, self.config.num_experts_per_tok, self.config.routed_scaling_factor, pos_buf=rk_pb)
-      sel, probs = (sel_p, probs_p) if isinstance(T, int) else (sel_p[:, :T], probs_p[:, :T])
+      if self.config.expert_gate_up and self.config.situ is not None and 2 <= M_max <= 64 and gu_tm is not None and gu_tm == dn_tm:
+        is_sd = (B_m > 1 and getattr(self, '_pos_buf', None) is not None)
+        gs_pb = getattr(self, '_pos_buf', None) if ((B_m == 1 and Tm_m > 1) or is_sd) else None
+        sel_p, probs_p, ss, tm, tc, mt = cuda_moe_router_topk_group_sort(
+          lg_p, b_f32, self.config.num_experts_per_tok, self.config.routed_scaling_factor, gu_tm, pos_buf=gs_pb, slot_mask=is_sd)
+        sel, probs = (sel_p, probs_p) if isinstance(T, int) else (sel_p[:, :T], probs_p[:, :T])
+        pre_sorted = (ss, tm, tc, mt, gu_tm)
+      else:
+        rk_pb = getattr(self, '_pos_buf', None) if (int(lg_p.shape[0]) == 1 and int(lg_p.shape[1]) > 1) else None
+        sel_p, probs_p = cuda_moe_router_topk(lg_p, b_f32, self.config.num_experts_per_tok, self.config.routed_scaling_factor, pos_buf=rk_pb)
+        sel, probs = (sel_p, probs_p) if isinstance(T, int) else (sel_p[:, :T], probs_p[:, :T])
     else:
       # fast path: without selection bias, normalized SOFTMAX is equivalent to SOFTMAX_WEIGHT
       if gating == ExpertGating.SOFTMAX and bias is None and normalize_topk:
@@ -818,32 +844,14 @@ class FFNBlock:
       if normalize_topk: probs = probs / probs.sum(axis=-1, keepdim=True)
       probs = probs * self.config.routed_scaling_factor
     if self.config.expert_gate_up and self.config.situ is not None and use_cuda_moe:
-      B_m, Tm_m = int(x.shape[0]), int(T if isinstance(T, int) else x.max_shape[1])
-      M_max = B_m * Tm_m
-      pre_sorted = None
-      gu_tm: int|None = None
-      dn_tm: int|None = None
-      if M_max >= 2 and self.config.num_experts <= 128:
-        gu, dn = self.ffn_gate_up_exps, self.ffn_down_exps
-        def _grp_tm(e:ExpertWeights, want_paired:bool) -> int|None:
-          if not e.use_custom_quant or e.weight.uop.axis is not None or e.weight_scale_inv is not None: return None
-          if getattr(e, '_nvfp4_q', None) is not None and getattr(e, '_nvfp4_sc', None) is not None and getattr(e, '_nvfp4_paired', False) == want_paired:
-            if M_max >= 512 and e.in_features % 64 == 0 and _supports_hw_fp4(e.weight.device): return 128
-            if M_max >= 16: return 16 if M_max <= 64 else 64
-            return 4 if (M_max <= 8 and e.in_features % 128 == 0 and e.in_features <= 4608) else 8
-          if e.fp8_weight is not None and e.fp8_scale is not None and e.in_features % 16 == 0:
-            if M_max >= 16 and e.in_features % 64 == 0: return 64
-            return 4 if M_max <= 4 else 8
-          return None
-        gu_tm, dn_tm = _grp_tm(gu, not hasattr(gu, 'bias')), _grp_tm(dn, False)
-        if gu_tm is not None and gu_tm == dn_tm:
-          is_sd = (B_m > 1 and getattr(self, '_pos_buf', None) is not None)
-          gs_pb = getattr(self, '_pos_buf', None) if ((B_m == 1 and Tm_m > 1) or is_sd) else None
-          sel_p = sel if isinstance(T, int) else sel.pad_to(sel.max_shape, value=0)
-          k_tok = self.config.num_experts_per_tok
-          ss, tm, tc, mt = cuda_moe_group_sort(_as_contig(sel_p, dtypes.int32).flatten(), self.config.num_experts, gu_tm,
-                                               pos_buf=gs_pb, k_per_tok=k_tok, slot_mask=is_sd, slot_stride=Tm_m * k_tok)
-          pre_sorted = (ss, tm, tc, mt, gu_tm)
+      if pre_sorted is None and gu_tm is not None and gu_tm == dn_tm:
+        is_sd = (B_m > 1 and getattr(self, '_pos_buf', None) is not None)
+        gs_pb = getattr(self, '_pos_buf', None) if ((B_m == 1 and Tm_m > 1) or is_sd) else None
+        sel_p = sel if isinstance(T, int) else sel.pad_to(sel.max_shape, value=0)
+        k_tok = self.config.num_experts_per_tok
+        ss, tm, tc, mt = cuda_moe_group_sort(_as_contig(sel_p, dtypes.int32).flatten(), self.config.num_experts, gu_tm,
+                                             pos_buf=gs_pb, k_per_tok=k_tok, slot_mask=is_sd, slot_stride=Tm_m * k_tok)
+        pre_sorted = (ss, tm, tc, mt, gu_tm)
       use_tc_path = (gu_tm in (16, 64, 128) and dn_tm in (16, 64, 128)) or (gu_tm is None and M_max >= 16)
       act_dt = dtypes.half if use_tc_path else None
       fuse_pr = probs if (fuse_weighted_sum and use_tc_path and M_max >= 128) else None
@@ -1112,7 +1120,7 @@ class RelAttentionBlock(TransformerBlock):
       BT = int(B) * T_pad
       sink_folded = getattr(self, '_sink_folded', False)
       use_pb = pos_buf if (int(B) == 1 and T_pad > 1) else None
-      fuse_sink_merge = (not sink_folded and T_pad < 16 and self.attn_sink_proj.in_features % 8 == 0
+      fuse_sink_merge = (not sink_folded and T_pad <= 16 and self.attn_sink_proj.in_features % 8 == 0
                          and (sink_raw_w := raw_native_weight(self.attn_sink_proj.weight)) is not None)
       sink_w = sink_dt = sink_x = None
       sink_x_stride = 1
@@ -1201,7 +1209,7 @@ class RelAttentionBlock(TransformerBlock):
         self.cache_kv, pos_buf, int(B), T_pad, H, Hkv, kv_len, window,
         ra.qk_clip, cfg.norm_eps, ra.log_scale_alpha, float(ra.log_scale_floor),
         q_s, q_o, k_s, k_o, v_s, v_o, k_taps, v_taps, k_hist=kh, v_hist=vh, kv_scale=kv_sc)
-      flash_out_dt = dtypes.half if (BT >= 64 and self.attn_output.fp8_weight is not None) else dtypes.float32
+      flash_out_dt = dtypes.half if (int(B) == 1 and T_pad > 16 and self.attn_output.fp8_weight is not None) else dtypes.float32
       attn_gated = cuda_rel_flash_attn(
         q_prepped, kv_after, r_in, rel_clip, rel_bias, sink_raw, g_in, pos_buf,
         int(B), T_pad, H, Hkv, kv_len, window, int(rel_bias.shape[0]),

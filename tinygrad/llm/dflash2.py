@@ -192,7 +192,7 @@ class DFlash2Drafter:
     self.ring_from[slot_id] = 0
     self.ring_end[slot_id] = 0
 
-  def make_prefill_on_taps(self, slot_id:int, prompt_ids:list[int]):
+  def make_prefill_on_taps(self, slot_id:int, prompt_ids:list[int], cut_points:list[int]|None=None):
     return lambda tb, sp, nt, _s=slot_id: self.ingest_taps(_s, tb, sp, nt, src_batch_idx=0)
 
   @property
@@ -611,32 +611,42 @@ class DFlash2Drafter:
       bs = list(range(b_sz))
       for _ in range(3):
         for s in bs: self.ring_from[s], self.ring_end[s] = 0, 1
-        _ = self.draft_blocks(bs, [0] * b_sz, [1] * b_sz, [1.0] * b_sz, [0] * b_sz)
-      dev.synchronize()
-      t_dr0 = time.perf_counter()
-      for s in bs: self.ring_from[s], self.ring_end[s] = 0, 1
-      _ = self.draft_blocks(bs, [0] * b_sz, [1] * b_sz, [1.0] * b_sz, [0] * b_sz)
-      dev.synchronize()
-      dr_ms = (time.perf_counter() - t_dr0) * 1e3
+        _ = self.draft_blocks(bs, [100 + s for s in bs], [1] * b_sz, [1.0] * b_sz, [0] * b_sz)
+      dr_samples: list[float] = []
+      for rep in range(3):
+        dev.synchronize()
+        t_dr0 = time.perf_counter()
+        for s in bs: self.ring_from[s], self.ring_end[s] = 0, 1
+        _ = self.draft_blocks(bs, [100 + s + rep for s in bs], [1] * b_sz, [1.0] * b_sz, [0] * b_sz)
+        dev.synchronize()
+        dr_samples.append((time.perf_counter() - t_dr0) * 1e3)
+      dr_samples.sort()
+      dr_ms = dr_samples[1]
       ci_src, cp_src = (self._last_cand_bufs if self.use_rejection_sampling else (None, None))
       cal_map: dict[int, float] = {}
       for t_v in (2, 4, DFLASH_BLOCK):
         for _ in range(3):
+          blks = [[100 + s * 31 + t * 7 for t in range(t_v)] for s in bs]
           _, taps_b = self.target.verify_step_slots(
-            bs, [[0] * t_v for _ in bs], [1] * b_sz, [1.0] * b_sz, seeds=[0] * b_sz, t_ver=t_v,
+            bs, blks, [1] * b_sz, [1.0] * b_sz, seeds=[0] * b_sz, t_ver=t_v,
             cand_ids_src=ci_src, cand_probs_src=cp_src)
           if b_sz >= 2:
             self.ingest_taps_batch(bs, taps_b, [1] * b_sz, [1] * b_sz)
-        dev.synchronize()
-        t_v0 = time.perf_counter()
-        _, taps_b = self.target.verify_step_slots(
-          bs, [[0] * t_v for _ in bs], [1] * b_sz, [1.0] * b_sz, seeds=[0] * b_sz, t_ver=t_v,
-          cand_ids_src=ci_src, cand_probs_src=cp_src)
-        self.target.rewind_conv_states(bs, [1] * b_sz, t_ver=t_v)
-        if b_sz == 1: self.ingest_taps(0, taps_b, 1, 1, src_batch_idx=0)
-        else: self.ingest_taps_batch(bs, taps_b, [1] * b_sz, [1] * b_sz)
-        dev.synchronize()
-        tot_ms = dr_ms + (time.perf_counter() - t_v0) * 1e3
+        v_samples: list[float] = []
+        for rep in range(3):
+          blks = [[100 + s * 31 + t * 7 + rep * 3 for t in range(t_v)] for s in bs]
+          dev.synchronize()
+          t_v0 = time.perf_counter()
+          _, taps_b = self.target.verify_step_slots(
+            bs, blks, [1] * b_sz, [1.0] * b_sz, seeds=[0] * b_sz, t_ver=t_v,
+            cand_ids_src=ci_src, cand_probs_src=cp_src)
+          self.target.rewind_conv_states(bs, [1] * b_sz, t_ver=t_v)
+          if b_sz == 1: self.ingest_taps(0, taps_b, 1, 1, src_batch_idx=0)
+          else: self.ingest_taps_batch(bs, taps_b, [1] * b_sz, [1] * b_sz)
+          dev.synchronize()
+          v_samples.append((time.perf_counter() - t_v0) * 1e3)
+        v_samples.sort()
+        tot_ms = dr_ms + v_samples[1]
         if 10.0 <= tot_ms <= 250.0: cal_map[t_v] = round(tot_ms, 1)
       if len(cal_map) == 3:
         self._step_ms_by_b[b_sz] = cal_map
