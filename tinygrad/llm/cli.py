@@ -85,6 +85,7 @@ def main():
   parser.add_argument("--prefix_cache_gb", type=float, default=None, help="Max GPU memory in GiB for global prefix checkpoint pool (0 to disable)")
   parser.add_argument("--kv_cache", type=str, choices=("fp16", "fp8"), default="fp16", help="Full-KV cache precision on CUDA (fp16 or fp8)")
   parser.add_argument("--dflash2", type=str, default=None, help="Path to Inkling-2-Mini DFlash 2 drafter HF directory")
+  parser.add_argument("--eagle", type=str, default=None, help="Path to Inkling-2-Mini TinyEagle drafter directory")
   parser.add_argument("--host", type=str, default="", help="Bind host for --serve (e.g. 127.0.0.1)")
   args = parser.parse_args()
   if args.benchmark: args.max_context = max(args.max_context, round_up(sum(args.benchmark)+1, 1024))
@@ -121,19 +122,26 @@ def main():
     except ImportError: print("warning: jinja2 is not installed, the model's chat template is disabled")
 
   # warmup the JIT
-  if args.warmup or args.serve or args.dflash2:
+  if args.warmup or args.serve or args.dflash2 or args.eagle:
     with Context(DEBUG=max(DEBUG.value, 1)):
-      if (args.max_batch > 1 or args.dflash2) and getattr(model, "_pos_buf", None) is not None: model.warmup_batched()
+      if (args.max_batch > 1 or args.dflash2 or args.eagle) and getattr(model, "_pos_buf", None) is not None: model.warmup_batched()
       else: model.warmup()
 
   drafter = None
-  if args.dflash2:
+  if args.eagle:
+    from tinygrad.llm.eagle import TinyEagleDrafter
+    with Context(DEBUG=max(DEBUG.value, 1)):
+      model.enable_speculative(max_t_ver=16)
+      drafter = TinyEagleDrafter.from_dir(model, args.eagle)
+      drafter.warmup()
+      print(f"loaded TinyEagle drafter from \"{args.eagle}\" (default_t_ver={drafter.default_t_ver}, step_ms={drafter._step_ms_by_b})")
+  elif args.dflash2:
     from tinygrad.llm.dflash2 import DFlash2Drafter
     with Context(DEBUG=max(DEBUG.value, 1)):
       model.enable_speculative()
       drafter = DFlash2Drafter(model, args.dflash2)
       drafter.warmup_dflash2()
-      print(f"loaded DFlash 2 drafter from \"{args.dflash2}\" (adaptive_b1={drafter.adaptive_b1})")
+      print(f"loaded DFlash 2 drafter from \"{args.dflash2}\" (adaptive_b1={drafter.adaptive_b1}, step_ms={drafter._step_ms_by_b})")
 
   # start server
   if args.serve: LLMServer((args.host, args.serve), model, model_name, tok, template,

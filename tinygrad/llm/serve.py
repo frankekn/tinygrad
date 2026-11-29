@@ -655,7 +655,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         on_taps = None
         try:
           if self.drafter is not None:
-            on_taps = (lambda tb, sp, nt, sid=s.slot_id: self.drafter.ingest_taps(sid, tb, sp, nt, src_batch_idx=0))
+            on_taps = self.drafter.make_prefill_on_taps(s.slot_id, req.ids)
           if pool is not None:
             if restore_cp is not None:
               skip_full = min(_lcp(s.cached_tokens, restore_cp.tokens), len(restore_cp.tokens))
