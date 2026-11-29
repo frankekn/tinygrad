@@ -7139,15 +7139,18 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
     float2 f2 = static_cast<float2>(p[2]), f3 = static_cast<float2>(p[3]);
     float2 f4 = static_cast<float2>(p[4]), f5 = static_cast<float2>(p[5]);
     float2 f6 = static_cast<float2>(p[6]), f7 = static_cast<float2>(p[7]);
-    for (int c = 0; c < cnt; c++) {{
-      const float4* xr4 = reinterpret_cast<const float4*>(x + (unsigned long long)sh_xrow[c] * I);
-      float4 xa = xr4[j * 4 + 0], xb = xr4[j * 4 + 1], xc = xr4[j * 4 + 2], xd = xr4[j * 4 + 3];
-      float s = f0.x * xa.x;
-      s = fmaf(f0.y, xa.y, s); s = fmaf(f1.x, xa.z, s); s = fmaf(f1.y, xa.w, s);
-      s = fmaf(f2.x, xb.x, s); s = fmaf(f2.y, xb.y, s); s = fmaf(f3.x, xb.z, s); s = fmaf(f3.y, xb.w, s);
-      s = fmaf(f4.x, xc.x, s); s = fmaf(f4.y, xc.y, s); s = fmaf(f5.x, xc.z, s); s = fmaf(f5.y, xc.w, s);
-      s = fmaf(f6.x, xd.x, s); s = fmaf(f6.y, xd.y, s); s = fmaf(f7.x, xd.z, s); s = fmaf(f7.y, xd.w, s);
-      acc0[c] += s;
+    #pragma unroll
+    for (int c = 0; c < TILE_M; c++) {{
+      if (c < cnt) {{
+        const float4* xr4 = reinterpret_cast<const float4*>(x + (unsigned long long)sh_xrow[c] * I);
+        float4 xa = xr4[j * 4 + 0], xb = xr4[j * 4 + 1], xc = xr4[j * 4 + 2], xd = xr4[j * 4 + 3];
+        float s = f0.x * xa.x;
+        s = fmaf(f0.y, xa.y, s); s = fmaf(f1.x, xa.z, s); s = fmaf(f1.y, xa.w, s);
+        s = fmaf(f2.x, xb.x, s); s = fmaf(f2.y, xb.y, s); s = fmaf(f3.x, xb.z, s); s = fmaf(f3.y, xb.w, s);
+        s = fmaf(f4.x, xc.x, s); s = fmaf(f4.y, xc.y, s); s = fmaf(f5.x, xc.z, s); s = fmaf(f5.y, xc.w, s);
+        s = fmaf(f6.x, xd.x, s); s = fmaf(f6.y, xd.y, s); s = fmaf(f7.x, xd.z, s); s = fmaf(f7.y, xd.w, s);
+        acc0[c] += s;
+      }}
     }}
     if (has1) {{
       uint4 u4 = row1[j];
@@ -7156,15 +7159,18 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
       f2 = static_cast<float2>(q[2]); f3 = static_cast<float2>(q[3]);
       f4 = static_cast<float2>(q[4]); f5 = static_cast<float2>(q[5]);
       f6 = static_cast<float2>(q[6]); f7 = static_cast<float2>(q[7]);
-      for (int c = 0; c < cnt; c++) {{
-        const float4* xr4 = reinterpret_cast<const float4*>(x + (unsigned long long)sh_xrow[c] * I);
-        float4 xa = xr4[j * 4 + 0], xb = xr4[j * 4 + 1], xc = xr4[j * 4 + 2], xd = xr4[j * 4 + 3];
-        float s = f0.x * xa.x;
-        s = fmaf(f0.y, xa.y, s); s = fmaf(f1.x, xa.z, s); s = fmaf(f1.y, xa.w, s);
-        s = fmaf(f2.x, xb.x, s); s = fmaf(f2.y, xb.y, s); s = fmaf(f3.x, xb.z, s); s = fmaf(f3.y, xb.w, s);
-        s = fmaf(f4.x, xc.x, s); s = fmaf(f4.y, xc.y, s); s = fmaf(f5.x, xc.z, s); s = fmaf(f5.y, xc.w, s);
-        s = fmaf(f6.x, xd.x, s); s = fmaf(f6.y, xd.y, s); s = fmaf(f7.x, xd.z, s); s = fmaf(f7.y, xd.w, s);
-        acc1[c] += s;
+      #pragma unroll
+      for (int c = 0; c < TILE_M; c++) {{
+        if (c < cnt) {{
+          const float4* xr4 = reinterpret_cast<const float4*>(x + (unsigned long long)sh_xrow[c] * I);
+          float4 xa = xr4[j * 4 + 0], xb = xr4[j * 4 + 1], xc = xr4[j * 4 + 2], xd = xr4[j * 4 + 3];
+          float s = f0.x * xa.x;
+          s = fmaf(f0.y, xa.y, s); s = fmaf(f1.x, xa.z, s); s = fmaf(f1.y, xa.w, s);
+          s = fmaf(f2.x, xb.x, s); s = fmaf(f2.y, xb.y, s); s = fmaf(f3.x, xb.z, s); s = fmaf(f3.y, xb.w, s);
+          s = fmaf(f4.x, xc.x, s); s = fmaf(f4.y, xc.y, s); s = fmaf(f5.x, xc.z, s); s = fmaf(f5.y, xc.w, s);
+          s = fmaf(f6.x, xd.x, s); s = fmaf(f6.y, xd.y, s); s = fmaf(f7.x, xd.z, s); s = fmaf(f7.y, xd.w, s);
+          acc1[c] += s;
+        }}
       }}
     }}
   }}
@@ -7172,15 +7178,18 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   unsigned long long sc_off = (unsigned long long)eid * O;
   float sc0 = row_scale[sc_off + o0];
   float sc1 = has1 ? row_scale[sc_off + o1] : 0.0f;
-  for (int c = 0; c < cnt; c++) {{
-    float v0 = acc0[c], v1 = acc1[c];
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {{
-      v0 += __shfl_down_sync(0xffffffffu, v0, off);
-      v1 += __shfl_down_sync(0xffffffffu, v1, off);
-    }}
-    if (lane == 0) {{
-      {epilogue}
+  #pragma unroll
+  for (int c = 0; c < TILE_M; c++) {{
+    if (c < cnt) {{
+      float v0 = acc0[c], v1 = acc1[c];
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {{
+        v0 += __shfl_down_sync(0xffffffffu, v0, off);
+        v1 += __shfl_down_sync(0xffffffffu, v1, off);
+      }}
+      if (lane == 0) {{
+        {epilogue}
+      }}
     }}
   }}
 }}
