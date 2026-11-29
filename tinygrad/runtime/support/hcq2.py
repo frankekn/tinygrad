@@ -2,7 +2,7 @@ from typing import cast, Any, Sequence, Callable
 import itertools, ctypes, struct, time
 from dataclasses import replace, dataclass, field
 from collections import defaultdict, Counter
-from tinygrad.helpers import dedup, pluralize, unwrap, to_tuple, Context, panic, partition, to_name, flatten, DEBUG, VIZ, ALL2ALL, PROFILE
+from tinygrad.helpers import dedup, pluralize, unwrap, to_tuple, Context, panic, partition, to_name, flatten, DEBUG, VIZ, ALL2ALL, PROFILE, getenv
 from tinygrad.device import Device, Buffer, BufferSpec, Compiled, HCQ_RUNTIME_DEV, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
 from tinygrad.device import is_iface_usb, peer_group, host_of
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, GroupOp, graph_rewrite, rewrite_group, exec_alu, uopfunc
@@ -361,12 +361,21 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
     return f"COPY:{copy_of.get((c.src[1].device, c.src[2].device), 0)}"
 
   devs = [get_enqueue_devs(c) for c in l.src]
+  max_cuda_batch = getenv("CUDA_HCQ_MAX_BATCH", 256)
   srcs:list[UOp] = []
   for hcq, grp in itertools.groupby(zip(l.src, devs), key=lambda e: bool(e[1])):
     run = list(grp)
     peers = {d: peer_group(d) for d in dedup(d[0] for _, d in run if d)}
     batches = [[(c, d[0], queue_for(c)) for c, d in run if peers[d[0]] == pg] for pg in dedup(peers.values())]
-    if hcq: srcs += [_finalize_batch(BatchCtx(batch, profile), batch is not batches[-1]) for batch in batches]
+    if hcq:
+      expanded = []
+      for batch in batches:
+        if max_cuda_batch > 0 and batch and batch[0][1].startswith("CUDA") and len(batch) > max_cuda_batch:
+          expanded.extend(batch[i:i+max_cuda_batch] for i in range(0, len(batch), max_cuda_batch))
+        else:
+          expanded.append(batch)
+      sync_cuda = getenv("CUDA_HCQ_SYNC_CHUNKS", 0)
+      srcs += [_finalize_batch(BatchCtx(b, profile), False if (sync_cuda and b and b[0][1].startswith("CUDA")) else (b is not expanded[-1])) for b in expanded]
     else: srcs += [c for c, _ in run]
   return l.replace(src=tuple(srcs))
 

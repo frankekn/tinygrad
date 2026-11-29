@@ -1,10 +1,24 @@
 from __future__ import annotations
-import copy, enum, functools, itertools, json, math, pathlib, re
+import copy, enum, functools, gc, itertools, json, math, pathlib, re
 from dataclasses import dataclass, replace
 from typing import Callable
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device, Context
-from tinygrad.dtype import least_upper_dtype
-from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
+from tinygrad.dtype import DType, least_upper_dtype
+from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed, ggml_data_to_tensor
+from tinygrad.llm.cuda_kernels import (cuda_custom_kernels_supported, raw_native_weight, _as_contig, _supports_hw_fp4,
+                                       cuda_moe_nvfp4_gemv, cuda_moe_bf16_gemv, cuda_dense_bf16_gemv,
+                                       quantize_bf16_to_fp8_rowwise, cuda_dense_fp8_gemv, cuda_dense_fp8_qkvgr_gemv,
+                                       cuda_moe_fp8_gemv, cuda_moe_nvfp4_grouped, cuda_moe_fp8_grouped,
+                                       cuda_moe_nvfp4_grouped_tc, cuda_moe_fp8_grouped_tc,
+                                       repack_nvfp4_to_soa, cuda_moe_nvfp4_gemv_soa,
+                                       cuda_moe_nvfp4_grouped_soa, cuda_moe_nvfp4_grouped_tc_soa,
+                                       cuda_dense_fp8_gemm_tc, cuda_dense_half_gemm_tc,
+                                       cuda_moe_group_sort, cuda_moe_router_topk, cuda_situ_act, cuda_short_conv_step,
+                                       cuda_moe_weighted_sum_conv, cuda_attn_res_mix, cuda_rmsnorm,
+                                       cuda_loop_ctrl_down, cuda_loop_ctrl_gate, cuda_rel_kv_prep,
+                                       cuda_rel_flash_attn, cuda_sample_logits, cuda_verify_reject_sample, cuda_write_i32_buf,
+                                       cuda_write_f32_buf, cuda_write_u64_buf, cuda_read_i32_buf,
+                                       CUDAGraphRunner, GenericCUDAGraph, cuda_conv_rewind_batch, cuda_pack_taps_bf16)
 from tinygrad.llm.hf import hf_load
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops, resolve, smax, ssimplify
@@ -88,6 +102,8 @@ class Linear(nn.Linear):
   scale:Tensor|None = None
   weight_scale_inv:Tensor|None = None
   weight_block_size:tuple[int, int] = (128, 128)
+  fp8_weight:Tensor|None = None
+  fp8_scale:Tensor|None = None
   def __init__(self, in_features:int, out_features:int, bias=True, groups:int=1):
     super().__init__(in_features, out_features, bias)
     self.in_features, self.out_features, self.groups = in_features, out_features, groups
@@ -146,11 +162,11 @@ class Linear(nn.Linear):
     if out is None: return None
     return (out if self.bias is None else out + _unview_float(self.bias).float()).cast(out_dt).reshape(*x.shape[:-1], self.out_features)
 
-  def __call__(self, x:Tensor) -> Tensor:
-    out = self._forward(x)
+  def __call__(self, x:Tensor, x_stride_mul:int=1, x_slot:int=0) -> Tensor:
+    out = self._forward(x, x_stride_mul=x_stride_mul, x_slot=x_slot)
     return out if self.scale is None else out * self.scale
 
-  def _forward(self, x:Tensor) -> Tensor:
+  def _forward(self, x:Tensor, x_stride_mul:int=1, x_slot:int=0) -> Tensor:
     if self.weight_scale_inv is not None:
       out = fp8_matmul(x, self.weight, self.weight_scale_inv, self.weight_block_size)
       return out + self.bias if self.bias is not None else out
@@ -158,6 +174,44 @@ class Linear(nn.Linear):
       if self.ggml_type is None: self.set_quantized(self.weight)
       custom = self._custom_quant(x, target) if self.ggml_type in _QUANT_TYPES and self.packed is not None else self._custom_dense(x)
       if custom is not None: return custom
+    if self.use_custom_quant and self.groups == 1 and self.weight.uop.axis is None \
+        and cuda_custom_kernels_supported(self.weight.device):
+      is_sym = not isinstance(x.numel(), int)
+      xp = x if not is_sym else x.pad_to(x.max_shape)
+      out_batch = xp.shape[:-2] if x_stride_mul > 1 else xp.shape[:-1]
+      tokens = int(prod(int(d) for d in out_batch))
+      use_pb = getattr(self, '_pos_buf', None) if (len(out_batch) >= 2 and int(out_batch[0]) == 1 and int(out_batch[1]) > 1) else None
+      out: Tensor|None = None
+      use_fp8_tc_small = (x_stride_mul == 1 and self.fp8_weight is not None and self.fp8_scale is not None
+                          and self.in_features % 64 == 0 and self.out_features >= 32 and tokens > 4)
+      use_small_gemv = (not use_fp8_tc_small and (
+        1 <= tokens <= 8 or (use_pb is None and self.fp8_weight is None and tokens <= 64 and self.out_features <= 256)))
+      if use_small_gemv:
+        x_in = _as_contig(xp, dtypes.float32).reshape(tokens * x_stride_mul, self.in_features)
+        if x_stride_mul == 1 and self.fp8_weight is not None and self.fp8_scale is not None and self.in_features % 16 == 0:
+          out = cuda_dense_fp8_gemv(self.fp8_weight, self.fp8_scale, x_in, tokens, self.out_features, self.in_features)
+        elif self.in_features % 8 == 0 and (raw := raw_native_weight(self.weight)) is not None:
+          w_buf, native_dt = raw
+          out = cuda_dense_bf16_gemv(w_buf, native_dt, x_in, tokens, self.out_features, self.in_features,
+                                     x_stride_mul=x_stride_mul, x_slot=x_slot)
+      elif tokens > 4:
+        in_dt = dtypes.half if xp.dtype == dtypes.half else dtypes.float32
+        x_in = _as_contig(xp, in_dt).reshape(tokens * x_stride_mul, self.in_features)
+        if x_stride_mul == 1 and self.fp8_weight is not None and self.fp8_scale is not None and self.in_features % 32 == 0:
+          out = cuda_dense_fp8_gemm_tc(self.fp8_weight, self.fp8_scale, x_in, tokens, self.out_features, self.in_features, pos_buf=use_pb)
+        elif self.in_features % 32 == 0 and (raw := raw_native_weight(self.weight)) is not None:
+          w_buf, native_dt = raw
+          out = cuda_dense_half_gemm_tc(w_buf, native_dt, x_in, tokens, self.out_features, self.in_features,
+                                        pos_buf=use_pb, x_stride_mul=x_stride_mul, x_slot=x_slot)
+      if out is not None:
+        out = out.reshape(*out_batch, self.out_features)
+        if is_sym:
+          orig_batch = x.shape[:-2] if x_stride_mul > 1 else x.shape[:-1]
+          out = out.shrink(tuple((0, s) for s in (*orig_batch, self.out_features)))
+        if self.bias is not None: out = out + self.bias.float()
+        out_dt = dtypes.float32 if (x.dtype == dtypes.half and out.dtype == dtypes.float32) else least_upper_dtype(self.weight.dtype, x.dtype)
+        return out.cast(out_dt)
+    if x_stride_mul > 1: x = x[..., x_slot, :]
     if self.groups > 1:
       out = (x.unsqueeze(-2) @ self.weight.reshape(self.groups, -1, self.in_features).transpose(-1, -2)).squeeze(-2)
       return out if self.bias is None else out + self.bias.reshape(self.groups, -1)
@@ -166,15 +220,31 @@ class Linear(nn.Linear):
 class ExpertWeights:
   """Like Linear but with num_experts dimension. Weight shape: (num_experts, out_features, in_features)."""
   ggml_type:int|None = None
+  _quant_checked = False
   use_custom_quant = True
   scale:Tensor|None = None
   weight_scale_inv:Tensor|None = None
   weight_block_size:tuple[int, int] = (128, 128)
+  fp8_weight:Tensor|None = None
+  fp8_scale:Tensor|None = None
   def __init__(self, num_experts:int, in_features:int, out_features:int, bias:bool=False):
     self.in_features, self.weight = in_features, Tensor.zeros(num_experts, out_features, in_features)
     if bias: self.bias = Tensor.zeros(num_experts, out_features)
   def set_quantized(self):
+    self._quant_checked = True
     if (found:=find_packed(self.weight, self.in_features)) is not None: self.ggml_type, self.packed = found
+  def _packed_moe(self, sel:Tensor, x:Tensor) -> Tensor|None:
+    if self.ggml_type is None or self.weight.uop.axis is not None: return None
+    E, O, I = (int(d) for d in self.weight.shape)
+    if int(self.packed.numel()) % E != 0: return None
+    expert_bytes = int(self.packed.numel()) // E
+    T = sel.shape[1]
+    sel_p, x_p = (sel, x) if isinstance(T, int) else (sel.pad_to(sel.max_shape, value=0), x.pad_to(x.max_shape))
+    sel_packed = self.packed.reshape(E, expert_bytes)[sel_p].contiguous()
+    n_elems = int(prod(int(d) for d in sel_p.shape)) * O * I
+    w_sel = ggml_data_to_tensor(sel_packed.flatten(), n_elems, self.ggml_type).cast(self.weight.dtype).reshape(*sel_p.shape, O, I)
+    ret = (x_p.unsqueeze(-2) @ w_sel.transpose(-1, -2)).contiguous().squeeze(-2)
+    return ret if isinstance(T, int) else ret[:, :T]
   def _custom_moe(self, sel:Tensor, x:Tensor, target:tuple[int, ...]) -> Tensor|None:
     assert self.ggml_type is not None
     T = sel.shape[1]
@@ -197,17 +267,119 @@ class ExpertWeights:
     out = (out.reshape(splits, B, Tm, slots, global_out).sum(0) if splits > 1 else
            out.reshape((ndev, B, Tm, slots, global_out) if ndev > 1 else (B, Tm, slots, global_out)))
     return out if isinstance(T, int) else out[..., :T, :, :]
-  def __call__(self, sel:Tensor, x:Tensor) -> Tensor:
+  def __call__(self, sel:Tensor, x:Tensor, fused_situ:tuple[float, float]|None=None,
+               out_dtype:DType|None=None, probs:Tensor|None=None,
+               pre_sorted:tuple[Tensor, Tensor, Tensor, int, int]|None=None,
+               nvfp4_out:bool=False, x_nvfp4:tuple[Tensor, Tensor]|None=None):
     if self.weight_scale_inv is not None:
       ret = fp8_matmul(x.unsqueeze(-2), self.weight[sel], self.weight_scale_inv[sel], self.weight_block_size).squeeze(-2)
     else:
       target = _amd_target(self.weight.device) if self.use_custom_quant else None
-      if self.ggml_type is None and target is not None:
+      if not self._quant_checked:
         self.set_quantized()
-        if self.ggml_type is None: self.use_custom_quant = False
       out = (self._custom_moe(sel, x, target) if target is not None and self.ggml_type in _QUANT_TYPES
              and not (self.weight.uop.axis == 0 and hasattr(self, 'bias')) else None)
+      if out is None and self.use_custom_quant and self.weight.uop.axis is None and cuda_custom_kernels_supported(self.weight.device):
+        T = sel.shape[1]
+        sel_p = sel if isinstance(T, int) else sel.pad_to(sel.max_shape, value=0)
+        x_p = x if (x_nvfp4 is not None or isinstance(T, int)) else x.pad_to(x.max_shape)
+        E, O, I = (int(d) for d in self.weight.shape)
+        B, Tm, slots = (int(d) for d in sel_p.shape)
+        x_slots = slots if x_nvfp4 is not None else int(x_p.shape[-2])
+        if x_slots in (1, slots):
+          M = B * Tm
+          if x_nvfp4 is not None:
+            x_rows, x_share = int(x_nvfp4[0].shape[0]), 1
+            assert x_rows == M * slots
+          else:
+            x_rows, x_share = M * x_slots, slots // x_slots
+          is_slot_decode = (B > 1 and getattr(self, '_pos_buf', None) is not None)
+          slot_stride = Tm * slots
+          use_pb = getattr(self, '_pos_buf', None) if ((B == 1 and Tm > 1) or is_slot_decode) else None
+          sel_flat = _as_contig(sel_p, dtypes.int32).flatten()
+          fs = fused_situ if (fused_situ is not None and not hasattr(self, 'bias')) else None
+          O_out = (O // 2) if fs is not None else O
+          can_fuse_probs = (fs is None and probs is not None and not hasattr(self, 'bias'))
+          probs_flat = _as_contig(probs if isinstance(T, int) else probs.pad_to(probs.max_shape), dtypes.float32).flatten() if can_fuse_probs and probs is not None else None
+          tc_out_dt = out_dtype if (fs is not None and out_dtype == dtypes.half) else dtypes.float32
+          if self.ggml_type == 40 and I % 64 == 0:
+            sc_f32 = getattr(self, '_scale_f32', None)
+            if sc_f32 is None and self.scale is not None: sc_f32 = self.scale.float().contiguous()
+            wq, wsc = getattr(self, '_nvfp4_q', None), getattr(self, '_nvfp4_sc', None)
+            if wq is not None and wsc is not None and getattr(self, '_nvfp4_paired', False) == (fs is not None):
+              if M == 1 or E > 128:
+                x_flat = _as_contig(x_p, dtypes.float32).reshape(x_rows, I)
+                raw_out = cuda_moe_nvfp4_gemv_soa(wq, wsc, x_flat, sel_flat, E, O, I, x_share, scale=sc_f32, fused_situ=fs)
+                used_fused_probs, keep_f16 = False, False
+              elif M < 16:
+                x_flat = _as_contig(x_p, dtypes.float32).reshape(x_rows, I)
+                raw_out = cuda_moe_nvfp4_grouped_soa(wq, wsc, x_flat, sel_flat, E, O, I, x_share, scale=sc_f32, pos_buf=use_pb, k_per_tok=slots,
+                                                     fused_situ=fs, slot_mask=is_slot_decode, slot_stride=slot_stride, pre_sorted=pre_sorted)
+                used_fused_probs, keep_f16 = False, False
+              else:
+                x_flat = x_nvfp4[0] if x_nvfp4 is not None else _as_contig(x_p, dtypes.half if x_p.dtype == dtypes.half else dtypes.float32).reshape(x_rows, I)
+                raw_out = cuda_moe_nvfp4_grouped_tc_soa(wq, wsc, x_flat, sel_flat, E, O, I, x_share, scale=sc_f32, pos_buf=use_pb, k_per_tok=slots, fused_situ=fs,
+                                                        out_dtype=tc_out_dt, probs=probs_flat, slot_mask=is_slot_decode, slot_stride=slot_stride, pre_sorted=pre_sorted,
+                                                        nvfp4_out=nvfp4_out, x_nvfp4=x_nvfp4)
+                if nvfp4_out and isinstance(raw_out, tuple): return raw_out
+                used_fused_probs, keep_f16 = (probs_flat is not None), (tc_out_dt == dtypes.half)
+            else:
+              x_flat = _as_contig(x_p, dtypes.float32).reshape(x_rows, I)
+              used_fused_probs, keep_f16 = False, False
+              if M == 1 or E > 128:
+                raw_out = cuda_moe_nvfp4_gemv(self.packed, x_flat, sel_flat, E, O, I, x_share, scale=sc_f32, fused_situ=fs)
+              elif M < 16:
+                raw_out = cuda_moe_nvfp4_grouped(self.packed, x_flat, sel_flat, E, O, I, x_share, scale=sc_f32, pos_buf=use_pb, k_per_tok=slots, fused_situ=fs)
+              else:
+                raw_out = cuda_moe_nvfp4_grouped_tc(self.packed, x_flat, sel_flat, E, O, I, x_share, scale=sc_f32, pos_buf=use_pb, k_per_tok=slots, fused_situ=fs)
+            if used_fused_probs:
+              out = raw_out.reshape(B, Tm, O_out).cast(least_upper_dtype(self.weight.dtype, probs.dtype if probs is not None else dtypes.float32))
+              return out if isinstance(T, int) else out[:, :T]
+            if keep_f16:
+              out = raw_out.reshape(B, Tm, slots, O_out)
+              return out if isinstance(T, int) else out[:, :T]
+            out = raw_out.reshape(B, Tm, slots, O_out).cast(least_upper_dtype(self.weight.dtype, x.dtype))
+            if not isinstance(T, int): out = out[:, :T]
+            return out if not hasattr(self, 'bias') else out + self.bias[sel]
+          elif self.fp8_weight is not None and self.fp8_scale is not None and I % 16 == 0:
+            if M == 1 or E > 128:
+              x_flat = _as_contig(x_p, dtypes.float32).reshape(x_rows, I)
+              raw_out = cuda_moe_fp8_gemv(self.fp8_weight, self.fp8_scale, x_flat, sel_flat, E, O, I, x_share, fused_situ=fs)
+              used_fused_probs, keep_f16 = False, False
+            elif M < 16 or I % 64 != 0:
+              x_flat = _as_contig(x_p, dtypes.float32).reshape(x_rows, I)
+              raw_out = cuda_moe_fp8_grouped(self.fp8_weight, self.fp8_scale, x_flat, sel_flat, E, O, I, x_share, pos_buf=use_pb, k_per_tok=slots,
+                                             fused_situ=fs, slot_mask=is_slot_decode, slot_stride=slot_stride, pre_sorted=pre_sorted)
+              used_fused_probs, keep_f16 = False, False
+            else:
+              x_flat = _as_contig(x_p, dtypes.half if x_p.dtype == dtypes.half else dtypes.float32).reshape(x_rows, I)
+              raw_out = cuda_moe_fp8_grouped_tc(self.fp8_weight, self.fp8_scale, x_flat, sel_flat, E, O, I, x_share, pos_buf=use_pb, k_per_tok=slots, fused_situ=fs,
+                                                out_dtype=tc_out_dt, probs=probs_flat, slot_mask=is_slot_decode, slot_stride=slot_stride, pre_sorted=pre_sorted)
+              used_fused_probs, keep_f16 = (probs_flat is not None), (tc_out_dt == dtypes.half)
+            if used_fused_probs:
+              out = raw_out.reshape(B, Tm, O_out).cast(least_upper_dtype(self.weight.dtype, probs.dtype if probs is not None else dtypes.float32))
+              return out if isinstance(T, int) else out[:, :T]
+            if keep_f16:
+              out = raw_out.reshape(B, Tm, slots, O_out)
+              return out if isinstance(T, int) else out[:, :T]
+            out = raw_out.reshape(B, Tm, slots, O_out).cast(least_upper_dtype(self.weight.dtype, x.dtype))
+            if not isinstance(T, int): out = out[:, :T]
+            return out if (fs is not None or not hasattr(self, 'bias')) else out + self.bias[sel]
+          elif self.ggml_type is None and I % 8 == 0 and (raw := raw_native_weight(self.weight)) is not None:
+            x_flat = _as_contig(x_p, dtypes.float32).reshape(x_rows, I)
+            w_buf, native_dt = raw
+            raw_out = cuda_moe_bf16_gemv(w_buf, native_dt, x_flat, sel_flat, E, O, I, x_share)
+            out = raw_out.reshape(B, Tm, slots, O).cast(least_upper_dtype(self.weight.dtype, x.dtype))
+            if fs is not None:
+              out = cuda_situ_act(out, fs[0], fs[1])
+          if out is not None and not isinstance(T, int): out = out[:, :T]
+      if out is None and self.ggml_type is not None: out = self._packed_moe(sel, x)
       ret = out if out is not None else (x.unsqueeze(-2) @ self.weight[sel].transpose(-1, -2)).contiguous().squeeze(-2)
+      if fused_situ is not None and out is None:
+        if self.scale is not None: ret = ret * self.scale[sel].unsqueeze(-1)
+        if hasattr(self, 'bias'): ret = ret + self.bias[sel]
+        g, u = ret.chunk(2, -1)
+        return (g / fused_situ[0]).tanh() * fused_situ[0] * g.sigmoid() * (u / fused_situ[1]).tanh() * fused_situ[1]
     if self.scale is not None: ret = ret * self.scale[sel].unsqueeze(-1)
     return ret if not hasattr(self, 'bias') else ret + self.bias[sel]
 
@@ -468,11 +640,29 @@ class AttentionResidual:
     self.weight = Tensor.zeros(config.dim) if queries is None else Tensor.zeros(queries, config.dim)
     self.norm_eps, self.new_block, self.normed = config.norm_eps, new_block, config.attn_res_normed
 
-  def mix(self, xs:Tensor) -> Tensor:  # xs: (B, T, N, D) streams -> (B, T, D), or (B, T, Q, D) with Q queries
+  def mix(self, xs:Tensor|tuple[Tensor, ...], post_norm_w:Tensor|None=None, pos_buf:Tensor|None=None,
+          last_tok_pos_buf:Tensor|None=None, out_dtype:DType=dtypes.float32) -> Tensor:
+    dev = xs[0].device if isinstance(xs, tuple) else xs.device
+    n_blk = len(xs) if isinstance(xs, tuple) else int(xs.shape[2])
+    if (w_f32 := getattr(self, '_weight_f32', None)) is not None and cuda_custom_kernels_supported(dev) and n_blk <= 16:
+      if isinstance(xs, tuple):
+        T = xs[0].shape[1]
+        xs_p: Tensor|tuple[Tensor, ...] = xs if isinstance(T, int) else tuple(t.pad_to(t.max_shape) for t in xs)
+      else:
+        T = xs.shape[1]
+        xs_p = xs if isinstance(T, int) else xs.pad_to(xs.max_shape)
+      out = cuda_attn_res_mix(xs_p, w_f32, self.norm_eps, self.normed, post_norm_w=post_norm_w,
+                              pos_buf=pos_buf, last_tok_pos_buf=last_tok_pos_buf, out_dtype=out_dtype)
+      return out if (isinstance(T, int) or last_tok_pos_buf is not None) else out[:, :T]
+    if isinstance(xs, tuple): xs = Tensor.stack(*xs, dim=2)
+    if last_tok_pos_buf is not None: xs = xs[:, -1:]
     xn = xs.rmsnorm(eps=self.norm_eps)
     scores = (xn.unsqueeze(-2) * self.weight.reshape(-1, xs.shape[-1])).sum(-1) * (int(xs.shape[-1])**-0.5 if self.normed else 1.0)
     out = (scores.softmax(2).unsqueeze(-1) * (xn if self.normed else xs).unsqueeze(3)).sum(2)
-    return out if self.weight.ndim > 1 else out.squeeze(2)
+    out = out if self.weight.ndim > 1 else out.squeeze(2)
+    if post_norm_w is not None:
+      out = out.rmsnorm(eps=self.norm_eps) * post_norm_w
+    return out
 
   def __call__(self, xs:Tensor, sublayer:Sublayer, pre:Tensor|None=None) -> tuple[Tensor, Tensor|None, Tensor|None]:
     out, aux = sublayer(self.mix(xs))
@@ -592,12 +782,22 @@ class FFNBlock:
       self.ffn_up      = Linear(config.dim, config.hidden_dim, bias=False)
       self.ffn_down    = Linear(config.hidden_dim, config.dim, bias=False)
 
-  def _feed_forward(self, x:Tensor, tokens:Tensor|None=None) -> Tensor:
-    if hasattr(self, 'ffn_down_exps'):
-      h = (self.ffn_routed_down(x) if self.config.expert_latent_dim else x).unsqueeze(2)  # (B, T, 1, D) - add expert dim for broadcasting
-      logits = self.ffn_gate_inp(x)
-      bias = self.exp_probs_b["bias"] if hasattr(self, 'exp_probs_b') else None
-      gating, normalize_topk = self.config.expert_gating_func, self.config.norm_topk_prob
+  def _moe_route_and_down(self, x:Tensor, tokens:Tensor|None=None, fuse_weighted_sum:bool=False) -> tuple[Tensor, Tensor]:
+    h = (self.ffn_routed_down(x) if self.config.expert_latent_dim else x).unsqueeze(2)  # (B, T, 1, D)
+    logits = self.ffn_gate_inp(x)
+    bias = self.exp_probs_b["bias"] if hasattr(self, 'exp_probs_b') else None
+    gating, normalize_topk = self.config.expert_gating_func, self.config.norm_topk_prob
+    T = x.shape[1]
+    use_cuda_moe = (cuda_custom_kernels_supported(x.device) and x.uop.axis is None and self.config.expert_group_count <= 1
+                    and not hasattr(self, 'ffn_gate_tid2eid') and self.config.num_experts <= 128)
+    if use_cuda_moe and gating == ExpertGating.SIGMOID and normalize_topk:
+      lg_p = logits if isinstance(T, int) else logits.pad_to(logits.max_shape)
+      b_f32 = getattr(self, '_exp_bias_f32', None)
+      if b_f32 is None and bias is not None: b_f32 = bias.float().contiguous()
+      rk_pb = getattr(self, '_pos_buf', None) if (int(lg_p.shape[0]) == 1 and int(lg_p.shape[1]) > 1) else None
+      sel_p, probs_p = cuda_moe_router_topk(lg_p, b_f32, self.config.num_experts_per_tok, self.config.routed_scaling_factor, pos_buf=rk_pb)
+      sel, probs = (sel_p, probs_p) if isinstance(T, int) else (sel_p[:, :T], probs_p[:, :T])
+    else:
       # fast path: without selection bias, normalized SOFTMAX is equivalent to SOFTMAX_WEIGHT
       if gating == ExpertGating.SOFTMAX and bias is None and normalize_topk:
         gating, normalize_topk = ExpertGating.SOFTMAX_WEIGHT, False
@@ -605,7 +805,6 @@ class FFNBlock:
       elif gating == ExpertGating.SOFTMAX:        scores = logits.softmax(-1)
       elif gating == ExpertGating.SIGMOID:        scores = logits.sigmoid()
       elif gating == ExpertGating.SQRT_SOFTPLUS:  scores = logits.softplus().sqrt()
-
       route_scores = scores if bias is None else scores + bias
       if self.config.expert_group_count > 1:
         groups = route_scores.unflatten(-1, (self.config.expert_group_count, -1))
@@ -615,13 +814,60 @@ class FFNBlock:
       _, sel = pairwise_topk(route_scores, self.config.num_experts_per_tok)
       if hasattr(self, 'ffn_gate_tid2eid'): sel = self.ffn_gate_tid2eid["weight"][unwrap(tokens)]
       probs = scores.gather(-1, sel)
-      # SOFTMAX_WEIGHT applies softmax after top-k selection
       if gating == ExpertGating.SOFTMAX_WEIGHT: probs = probs.softmax(-1)
       if normalize_topk: probs = probs / probs.sum(axis=-1, keepdim=True)
       probs = probs * self.config.routed_scaling_factor
+    if self.config.expert_gate_up and self.config.situ is not None and use_cuda_moe:
+      B_m, Tm_m = int(x.shape[0]), int(T if isinstance(T, int) else x.max_shape[1])
+      M_max = B_m * Tm_m
+      pre_sorted = None
+      gu_tm: int|None = None
+      dn_tm: int|None = None
+      if M_max >= 2 and self.config.num_experts <= 128:
+        gu, dn = self.ffn_gate_up_exps, self.ffn_down_exps
+        def _grp_tm(e:ExpertWeights, want_paired:bool) -> int|None:
+          if not e.use_custom_quant or e.weight.uop.axis is not None or e.weight_scale_inv is not None: return None
+          if getattr(e, '_nvfp4_q', None) is not None and getattr(e, '_nvfp4_sc', None) is not None and getattr(e, '_nvfp4_paired', False) == want_paired:
+            if M_max >= 512 and e.in_features % 64 == 0 and _supports_hw_fp4(e.weight.device): return 128
+            if M_max >= 16: return 16 if M_max <= 64 else 64
+            return 4 if (M_max <= 8 and e.in_features % 128 == 0 and e.in_features <= 4608) else 8
+          if e.fp8_weight is not None and e.fp8_scale is not None and e.in_features % 16 == 0:
+            if M_max >= 16 and e.in_features % 64 == 0: return 64
+            return 4 if M_max <= 4 else 8
+          return None
+        gu_tm, dn_tm = _grp_tm(gu, not hasattr(gu, 'bias')), _grp_tm(dn, False)
+        if gu_tm is not None and gu_tm == dn_tm:
+          is_sd = (B_m > 1 and getattr(self, '_pos_buf', None) is not None)
+          gs_pb = getattr(self, '_pos_buf', None) if ((B_m == 1 and Tm_m > 1) or is_sd) else None
+          sel_p = sel if isinstance(T, int) else sel.pad_to(sel.max_shape, value=0)
+          k_tok = self.config.num_experts_per_tok
+          ss, tm, tc, mt = cuda_moe_group_sort(_as_contig(sel_p, dtypes.int32).flatten(), self.config.num_experts, gu_tm,
+                                               pos_buf=gs_pb, k_per_tok=k_tok, slot_mask=is_sd, slot_stride=Tm_m * k_tok)
+          pre_sorted = (ss, tm, tc, mt, gu_tm)
+      use_tc_path = (gu_tm in (16, 64, 128) and dn_tm in (16, 64, 128)) or (gu_tm is None and M_max >= 16)
+      act_dt = dtypes.half if use_tc_path else None
+      fuse_pr = probs if (fuse_weighted_sum and use_tc_path and M_max >= 128) else None
+      gu, dn = self.ffn_gate_up_exps, self.ffn_down_exps
+      use_nvfp4_pipe = (gu_tm in (64, 128) and dn_tm in (64, 128) and M_max >= 128
+                        and getattr(gu, '_nvfp4_q', None) is not None and getattr(dn, '_nvfp4_q', None) is not None
+                        and not hasattr(gu, 'bias') and not hasattr(dn, 'bias')
+                        and gu.in_features % 64 == 0 and dn.in_features % 64 == 0 and (int(gu.weight.shape[1]) // 2) % 64 == 0
+                        and _supports_hw_fp4(gu.weight.device))
+      if use_nvfp4_pipe:
+        act_fp4 = gu(sel, h, fused_situ=self.config.situ, nvfp4_out=True, pre_sorted=pre_sorted)
+        x_down = dn(sel, h, probs=fuse_pr, pre_sorted=pre_sorted, x_nvfp4=act_fp4)
+      else:
+        act = gu(sel, h, fused_situ=self.config.situ, out_dtype=act_dt, pre_sorted=pre_sorted)
+        x_down = dn(sel, act, probs=fuse_pr, pre_sorted=pre_sorted)
+    else:
       gate, up = self.ffn_gate_up_exps(sel, h).chunk(2, -1) if self.config.expert_gate_up else (self.ffn_gate_exps(sel, h), self.ffn_up_exps(sel, h))
-      x_down = self.ffn_down_exps(sel, gated_activation(gate, up, self.config).contiguous())  # ([ndev,] B, T, k, D)
-      out = (x_down * probs.unsqueeze(-1)).sum(axis=-2)  # ([ndev,] B, T, D)
+      x_down = self.ffn_down_exps(sel, gated_activation(gate, up, self.config).contiguous())
+    return x_down, probs
+
+  def _feed_forward(self, x:Tensor, tokens:Tensor|None=None) -> Tensor:
+    if hasattr(self, 'ffn_down_exps'):
+      x_down, probs = self._moe_route_and_down(x, tokens)
+      out = x_down if x_down.ndim == 3 else (x_down * probs.unsqueeze(-1)).sum(axis=-2)  # ([ndev,] B, T, D)
       if out.ndim == x.ndim + 1: out = out.sum(0)
       if self.config.expert_latent_dim: out = self.ffn_routed_up(self.ffn_routed_norm(out))
       if hasattr(self, 'ffn_gate_shexp'):
@@ -642,14 +888,99 @@ class FFNBlock:
     mask = self._indexer_mask(x, start_pos, idx_mask)
     return self._attention(x, start_pos, mask), mask
 
-  def __call__(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None, tokens:Tensor|None=None, pre:Tensor|None=None,
-               prev_pass:Tensor|None=None):
-    self._init_state(x)
-    if hasattr(self, 'ple'): self.ple._init_state(x)
+  def __call__(self, x:Tensor|tuple[Tensor, ...], start_pos:StartPos, idx_mask:Tensor|None=None, tokens:Tensor|None=None, pre:Tensor|None=None,
+               prev_pass:Tensor|tuple[Tensor, ...]|None=None):
+    x0 = x[0] if isinstance(x, tuple) else x
+    self._init_state(x0)
+    if hasattr(self, 'ple'): self.ple._init_state(x0)
+    if isinstance(x, tuple):
+      n_res = len(x)
+      pp_tup = prev_pass if isinstance(prev_pass, tuple) else (() if prev_pass is None else (prev_pass,))
+      n_prev = len(pp_tup)
+      @function(precompile=True, allow_implicit=True)
+      def _run_tup(start_pos:StartPos, idx_mask:Tensor|None, tokens:Tensor|None, pre:Tensor|None, *dyn:Tensor):
+        xs = dyn[:n_res]
+        pp = dyn[n_res:n_res+n_prev] if n_prev else None
+        assert isinstance(self, RelAttentionBlock) and getattr(self, '_pos_buf', None) is not None
+        window = self.config.sliding_window
+        attn_pn_w = getattr(self, '_attn_norm_w_f32', None) if window else getattr(self, '_qkv_inp_norm_w_f32', None)
+        ffn_pn_w = getattr(self, '_ffn_norm_w_f32', None)
+        use_pb = self._pos_buf if (int(xs[0].shape[0]) == 1 and int(xs[0].max_shape[1]) > 1) else None
+        out_dt = dtypes.half if (int(xs[0].shape[0]) == 1 and int(xs[0].max_shape[1]) >= 64) else dtypes.float32
+        if pp is None:
+          h_attn = self.attn_res_score.mix(xs, post_norm_w=attn_pn_w, pos_buf=use_pb, out_dtype=out_dt) if attn_pn_w is not None else self.attn_norm(self.attn_res_score.mix(xs, pos_buf=use_pb))
+          xs = self._attention(h_attn, start_pos, idx_mask, pre_normed=(attn_pn_w is not None),
+                               res_blocks=xs, res_new_block=self.attn_res_score.new_block)
+          h_ffn = self.ffn_res_score.mix(xs, post_norm_w=ffn_pn_w, pos_buf=use_pb, out_dtype=out_dt) if ffn_pn_w is not None else self.ffn_norm(self.ffn_res_score.mix(xs, pos_buf=use_pb))
+          out_xs = self._feed_forward(h_ffn, tokens, res_blocks=xs)
+          return (out_xs[-1], *(t for t in (idx_mask, pre) if t is not None))
+        T, T_pad, D = xs[0].shape[1], int(xs[0].max_shape[1]), self.config.dim
+        lc_dt = dtypes.bfloat16 if (int(xs[0].shape[0]) == 1 and T_pad >= 64) else dtypes.float32
+        pp_p = pp if isinstance(T, int) else tuple(t.pad_to((int(t.shape[0]), T_pad, D)) for t in pp)
+        msgs = self.loop_ctrl.msg_query.mix(pp_p, pos_buf=use_pb, out_dtype=lc_dt)
+        lc = self.loop_ctrl
+        h_raw = self.attn_res_score.mix(xs, pos_buf=use_pb, out_dtype=lc_dt)
+        h_p = h_raw if isinstance(T, int) else h_raw.pad_to((int(h_raw.shape[0]), T_pad, *h_raw.shape[2:]))
+        h_bcast = (h_p.ndim == 3)
+        z_qkv = cuda_loop_ctrl_down(h_p, msgs, lc._down_qkv, lc._native_dt, 3, lc._gate_rank, D, 0, h_bcast, 1e-6, pos_buf=use_pb)
+        y_qkv_dt = lc_dt if attn_pn_w is not None else dtypes.float32
+        y_qkv = cuda_loop_ctrl_gate(h_p, msgs, z_qkv, lc._fg_qkv, lc._native_dt, 3, lc._gate_rank, D, 0, h_bcast, pos_buf=use_pb, out_dtype=y_qkv_dt)
+        h_attn = cuda_rmsnorm(y_qkv, attn_pn_w, self.config.norm_eps, pos_buf=use_pb, out_dtype=out_dt) if attn_pn_w is not None else self.attn_norm(y_qkv)
+        if not isinstance(T, int): h_attn = h_attn[:, :T]
+        xs = self._attention(h_attn, start_pos, idx_mask, pre_normed=(attn_pn_w is not None),
+                             res_blocks=xs, res_new_block=self.attn_res_score.new_block)
+        h_f = self.ffn_res_score.mix(xs, pos_buf=use_pb, out_dtype=lc_dt)
+        hf_p = h_f if isinstance(T, int) else h_f.pad_to((int(h_f.shape[0]), T_pad, D))
+        z_f = cuda_loop_ctrl_down(hf_p, msgs, lc._down_ffn, lc._native_dt, 1, lc._gate_rank, D, 3, True, 1e-6, pos_buf=use_pb)
+        y_f_dt = lc_dt if ffn_pn_w is not None else dtypes.float32
+        y_f = cuda_loop_ctrl_gate(hf_p, msgs, z_f, lc._fg_ffn, lc._native_dt, 1, lc._gate_rank, D, 3, True, pos_buf=use_pb, out_dtype=y_f_dt)
+        h_ffn = cuda_rmsnorm(y_f, ffn_pn_w, self.config.norm_eps, pos_buf=use_pb, out_dtype=out_dt) if ffn_pn_w is not None else self.ffn_norm(y_f)
+        if not isinstance(T, int): h_ffn = h_ffn[:, :T]
+        out_xs = self._feed_forward(h_ffn, tokens, res_blocks=xs)
+        return (out_xs[-1], *(t for t in (idx_mask, pre) if t is not None))
+      ret = _run_tup(start_pos, idx_mask, tokens, pre, *x, *pp_tup)
+      new_partial, *rest = ret
+      out_tup = (*x, new_partial) if self.attn_res_score.new_block else (*x[:-1], new_partial)
+      return out_tup, rest[0] if rest else None, pre
     # we pass in the weights implicitly so we unpack the GGUF on the fly
     @function(precompile=True, allow_implicit=True)
     def _run(x:Tensor, start_pos:StartPos, idx_mask:Tensor|None, tokens:Tensor|None, pre:Tensor|None, prev_pass:Tensor|None):
       if hasattr(self, 'ple'): x = x + self.ple(x, start_pos)  # (B, T, hc, D)
+      if (isinstance(self, RelAttentionBlock) and getattr(self, '_pos_buf', None) is not None and self.config.attn_res_block_size
+          and self.config.hc is None and cuda_custom_kernels_supported(x.device)):
+        window = self.config.sliding_window
+        attn_pn_w = getattr(self, '_attn_norm_w_f32', None) if window else getattr(self, '_qkv_inp_norm_w_f32', None)
+        ffn_pn_w = getattr(self, '_ffn_norm_w_f32', None)
+        use_pb = self._pos_buf if (int(x.shape[0]) == 1 and int(x.max_shape[1]) > 1) else None
+        if prev_pass is None:
+          h_attn = self.attn_res_score.mix(x, post_norm_w=attn_pn_w, pos_buf=use_pb) if attn_pn_w is not None else self.attn_norm(self.attn_res_score.mix(x, pos_buf=use_pb))
+          x = self._attention(h_attn, start_pos, idx_mask, pre_normed=(attn_pn_w is not None),
+                              res_xs=x, res_new_block=self.attn_res_score.new_block)
+          h_ffn = self.ffn_res_score.mix(x, post_norm_w=ffn_pn_w, pos_buf=use_pb) if ffn_pn_w is not None else self.ffn_norm(self.ffn_res_score.mix(x, pos_buf=use_pb))
+          out = self._feed_forward(h_ffn, tokens, res_xs=x)
+          return (out, *(t for t in (idx_mask, pre) if t is not None))
+        if getattr(self.loop_ctrl, '_down_qkv', None) is not None:
+          T, T_pad, D = x.shape[1], int(x.max_shape[1]), self.config.dim
+          pp = prev_pass if isinstance(T, int) else prev_pass.pad_to((int(prev_pass.shape[0]), T_pad, int(prev_pass.shape[2]), D))
+          msgs = self.loop_ctrl.msg_query.mix(pp, pos_buf=use_pb)
+          lc = self.loop_ctrl
+          h_raw = self.attn_res_score.mix(x, pos_buf=use_pb)
+          h_p = h_raw if isinstance(T, int) else h_raw.pad_to((int(h_raw.shape[0]), T_pad, *h_raw.shape[2:]))
+          h_bcast = (h_p.ndim == 3)
+          z_qkv = cuda_loop_ctrl_down(h_p, msgs, lc._down_qkv, lc._native_dt, 3, lc._gate_rank, D, 0, h_bcast, 1e-6, pos_buf=use_pb)
+          y_qkv = cuda_loop_ctrl_gate(h_p, msgs, z_qkv, lc._fg_qkv, lc._native_dt, 3, lc._gate_rank, D, 0, h_bcast, pos_buf=use_pb)
+          h_attn = cuda_rmsnorm(y_qkv, attn_pn_w, self.config.norm_eps, pos_buf=use_pb) if attn_pn_w is not None else self.attn_norm(y_qkv)
+          if not isinstance(T, int): h_attn = h_attn[:, :T]
+          x = self._attention(h_attn, start_pos, idx_mask, pre_normed=(attn_pn_w is not None),
+                              res_xs=x, res_new_block=self.attn_res_score.new_block)
+          h_f = self.ffn_res_score.mix(x, pos_buf=use_pb)
+          hf_p = h_f if isinstance(T, int) else h_f.pad_to((int(h_f.shape[0]), T_pad, D))
+          z_f = cuda_loop_ctrl_down(hf_p, msgs, lc._down_ffn, lc._native_dt, 1, lc._gate_rank, D, 3, True, 1e-6, pos_buf=use_pb)
+          y_f = cuda_loop_ctrl_gate(hf_p, msgs, z_f, lc._fg_ffn, lc._native_dt, 1, lc._gate_rank, D, 3, True, pos_buf=use_pb)
+          h_ffn = cuda_rmsnorm(y_f, ffn_pn_w, self.config.norm_eps, pos_buf=use_pb) if ffn_pn_w is not None else self.ffn_norm(y_f)
+          if not isinstance(T, int): h_ffn = h_ffn[:, :T]
+          out = self._feed_forward(h_ffn, tokens, res_xs=x)
+          return (out, *(t for t in (idx_mask, pre) if t is not None))
       def attn_in(h): return h if prev_pass is None else Tensor.stack(*(self.loop_ctrl(prev_pass, h, n) for n in "qkv"), dim=2)
       def ffn_in(h): return h if prev_pass is None else self.loop_ctrl(prev_pass, h, "ffn")
       res_attn = res_ffn = lambda xs, sublayer, pre: (xs + (ret:=sublayer(xs))[0], ret[1], pre)
@@ -764,9 +1095,136 @@ class RelAttentionBlock(TransformerBlock):
     out, store = short_conv(self.conv_states[conv["weight"]], x, w, self.initial, silu=False)
     return Tensor(((x + out[:, :T]) / math.sqrt((1 if taps is None else 2) * w.shape[-1] + 1)).contiguous().uop.after(store))
 
-  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None) -> Tensor:
+  def _attention(self, x:Tensor, start_pos:StartPos, idx_mask:Tensor|None=None,
+                 pre_normed:bool=False, res_xs:Tensor|None=None, res_new_block:bool=False,
+                 res_blocks:tuple[Tensor, ...]|None=None) -> Tensor|tuple[Tensor, ...]:
     assert len(start_pos) == 1, "independent positions are not supported for relative attention"
     (B, T), cfg, ra, H, window = x.shape[:2], self.config, unwrap(self.config.rel_attn), self.config.n_heads, self.config.sliding_window
+    if (pos_buf := getattr(self, '_pos_buf', None)) is not None and cuda_custom_kernels_supported(x.device) and cfg.head_dim == 128 and ra.length == 16:
+      T_pad, D, Hkv = int(x.max_shape[1]), cfg.dim, cfg.n_kv_heads
+      kv_len = int(self.cache_kv.shape[3])
+      xq, xk, xv = (x, x, x) if x.ndim == 3 else (x[:, :, 0], x[:, :, 1], x[:, :, 2])
+      if not window and not pre_normed: xq, xk, xv = self.attn_q_inp_norm(xq), self.attn_k_inp_norm(xk), self.attn_v_inp_norm(xv)
+      if not isinstance(T, int):
+        xq_p, xk_p, xv_p = xq.pad_to((B, T_pad, D)), xk.pad_to((B, T_pad, D)), xv.pad_to((B, T_pad, D))
+      else:
+        xq_p, xk_p, xv_p = xq, xk, xv
+      BT = int(B) * T_pad
+      sink_folded = getattr(self, '_sink_folded', False)
+      use_pb = pos_buf if (int(B) == 1 and T_pad > 1) else None
+      fuse_sink_merge = (not sink_folded and T_pad < 16 and self.attn_sink_proj.in_features % 8 == 0
+                         and (sink_raw_w := raw_native_weight(self.attn_sink_proj.weight)) is not None)
+      sink_w = sink_dt = sink_x = None
+      sink_x_stride = 1
+      if (qkvgr_w := getattr(self, '_qkvgr_fp8', None)) is not None:
+        qkvgr_n = int(qkvgr_w.shape[0])
+        if x.ndim == 4:
+          x4_p = x if isinstance(T, int) else x.pad_to((int(B), T_pad, 3, D))
+          x4_dt = dtypes.half if (BT >= 64 and x4_p.dtype == dtypes.half) else dtypes.float32
+          x4_flat = _as_contig(x4_p, x4_dt).reshape(BT, 3, D)
+          if 1 <= BT <= 4:
+            qkvgr = cuda_dense_fp8_qkvgr_gemv(qkvgr_w, self._qkvgr_scale, x4_flat, BT, qkvgr_n, D).reshape(B, T_pad, qkvgr_n)
+          else:
+            qkvgr = cuda_dense_fp8_gemm_tc(qkvgr_w, self._qkvgr_scale, x4_flat, BT, qkvgr_n, D, pos_buf=use_pb, qkv_mode=True).reshape(B, T_pad, qkvgr_n)
+          if fuse_sink_merge:
+            sink_raw, s_s, s_o = None, H, 0
+            sink_w, sink_dt, sink_x, sink_x_stride = sink_raw_w[0], sink_raw_w[1], x4_flat, 3
+          elif sink_folded:
+            sink_raw, s_s, s_o = qkvgr, qkvgr_n, 8576
+          else:
+            sink_raw, s_s, s_o = self.attn_sink_proj(x4_p, x_stride_mul=3, x_slot=0), H, 0
+          k_taps, v_taps = (None, None) if window > 0 else (self.attn_k_conv_proj(x4_p, x_stride_mul=3, x_slot=1),
+                                                            self.attn_v_conv_proj(x4_p, x_stride_mul=3, x_slot=2))
+        else:
+          xq_dt = dtypes.half if (BT >= 64 and xq_p.dtype == dtypes.half) else dtypes.float32
+          xq_flat = _as_contig(xq_p, xq_dt).reshape(BT, D)
+          if 1 <= BT <= 4:
+            qkvgr = cuda_dense_fp8_gemv(qkvgr_w, self._qkvgr_scale, xq_flat, BT, qkvgr_n, D).reshape(B, T_pad, qkvgr_n)
+          else:
+            qkvgr = cuda_dense_fp8_gemm_tc(qkvgr_w, self._qkvgr_scale, xq_flat, BT, qkvgr_n, D, pos_buf=use_pb, qkv_mode=False).reshape(B, T_pad, qkvgr_n)
+          if fuse_sink_merge:
+            sink_raw, s_s, s_o = None, H, 0
+            sink_w, sink_dt, sink_x, sink_x_stride = sink_raw_w[0], sink_raw_w[1], xq_flat, 1
+          else:
+            sink_raw, s_s, s_o = (qkvgr, qkvgr_n, 8576) if sink_folded else (self.attn_sink_proj(xq_p), H, 0)
+          k_taps, v_taps = (None, None) if window > 0 else (self.attn_k_conv_proj(xk_p), self.attn_v_conv_proj(xv_p))
+        q_in, k_in, v_in, g_in, r_in = qkvgr, qkvgr, qkvgr, qkvgr, qkvgr
+        q_s, q_o, k_s, k_o, v_s, v_o, g_s, g_o, r_s, r_o = qkvgr_n, 0, qkvgr_n, 3072, qkvgr_n, 4096, qkvgr_n, 5120, qkvgr_n, 8192
+      elif window == 0 and (qgr_w := getattr(self, '_qgr_fp8', None)) is not None:
+        qgr_n = int(qgr_w.shape[0])
+        xq_flat = _as_contig(xq_p, dtypes.float32).reshape(BT, D)
+        if 1 <= BT <= 4:
+          qgr = cuda_dense_fp8_gemv(qgr_w, self._qgr_scale, xq_flat, BT, qgr_n, D).reshape(B, T_pad, qgr_n)
+        else:
+          qgr = cuda_dense_fp8_gemm_tc(qgr_w, self._qgr_scale, xq_flat, BT, qgr_n, D, pos_buf=use_pb, qkv_mode=False).reshape(B, T_pad, qgr_n)
+        q_in, g_in, r_in = qgr, qgr, qgr
+        q_s, q_o, g_s, g_o, r_s, r_o = qgr_n, 0, qgr_n, 3072, qgr_n, 6144
+        if fuse_sink_merge:
+          sink_raw, s_s, s_o = None, H, 0
+          sink_w, sink_dt, sink_x, sink_x_stride = sink_raw_w[0], sink_raw_w[1], xq_flat, 1
+        else:
+          sink_raw, s_s, s_o = (qgr, qgr_n, 6528) if sink_folded else (self.attn_sink_proj(xq_p), H, 0)
+        k_in, v_in = self.attn_k(xk_p), self.attn_v(xv_p)
+        k_s, k_o, v_s, v_o = Hkv * 128, 0, Hkv * 128, 0
+        k_taps, v_taps = self.attn_k_conv_proj(xk_p), self.attn_v_conv_proj(xv_p)
+      else:
+        if fuse_sink_merge:
+          sink_raw, s_s, s_o = None, H, 0
+          sink_w, sink_dt, sink_x, sink_x_stride = sink_raw_w[0], sink_raw_w[1], _as_contig(xq_p, dtypes.float32).reshape(BT, D), 1
+        else:
+          sink_raw, s_s, s_o = self.attn_sink_proj(xq_p), H, 0
+        q_in, k_in, v_in = self.attn_q(xq_p), self.attn_k(xk_p), self.attn_v(xv_p)
+        g_in, r_in = self.attn_gate(xq_p), self.attn_rel(xq_p)
+        q_s, q_o, k_s, k_o, v_s, v_o = H * 128, 0, Hkv * 128, 0, Hkv * 128, 0
+        g_s, g_o, r_s, r_o = H * 128, 0, H * 16, 0
+        k_taps, v_taps = (None, None) if window else (self.attn_k_conv_proj(xk_p), self.attn_v_conv_proj(xv_p))
+      q_clip = getattr(self, '_q_clip_f32', None)
+      if q_clip is None: q_clip = self.attn_q_clip["weight"].float().contiguous()
+      k_cw = getattr(self, '_k_conv_w_f32', None)
+      if k_cw is None: k_cw = self.attn_k_conv["weight"].float().contiguous()
+      v_cw = getattr(self, '_v_conv_w_f32', None)
+      if v_cw is None: v_cw = self.attn_v_conv["weight"].float().contiguous()
+      rel_clip = getattr(self, '_rel_clip_f32', None)
+      if rel_clip is None: rel_clip = self.attn_rel_clip["weight"].float().contiguous()
+      rel_bias = getattr(self, '_rel_bias_f32', None)
+      if rel_bias is None: rel_bias = self.attn_rel_bias["weight"].float().contiguous()
+      ap_cw = getattr(self, '_attn_post_conv_w_f32', None)
+      if ap_cw is None: ap_cw = self.attn_post_conv["weight"].float().contiguous()
+      hists = getattr(self, '_conv_hists', None)
+      kh = hists[self.attn_k_conv["weight"]] if hists is not None else None
+      vh = hists[self.attn_v_conv["weight"]] if hists is not None else None
+      aph = hists[self.attn_post_conv["weight"]] if hists is not None else None
+      kv_sc = getattr(self, 'cache_kv_scale', None)
+      q_prepped, kv_after = cuda_rel_kv_prep(
+        q_in, k_in, v_in, q_clip, k_cw, v_cw,
+        self.conv_states[self.attn_k_conv["weight"]], self.conv_states[self.attn_v_conv["weight"]],
+        self.cache_kv, pos_buf, int(B), T_pad, H, Hkv, kv_len, window,
+        ra.qk_clip, cfg.norm_eps, ra.log_scale_alpha, float(ra.log_scale_floor),
+        q_s, q_o, k_s, k_o, v_s, v_o, k_taps, v_taps, k_hist=kh, v_hist=vh, kv_scale=kv_sc)
+      flash_out_dt = dtypes.half if (BT >= 64 and self.attn_output.fp8_weight is not None) else dtypes.float32
+      attn_gated = cuda_rel_flash_attn(
+        q_prepped, kv_after, r_in, rel_clip, rel_bias, sink_raw, g_in, pos_buf,
+        int(B), T_pad, H, Hkv, kv_len, window, int(rel_bias.shape[0]),
+        ra.rel_clip, ra.log_scale_alpha, float(ra.log_scale_floor),
+        r_s, r_o, g_s, g_o, s_stride=s_s, s_off=s_o,
+        sink_w=sink_w, sink_dt=sink_dt, sink_x=sink_x, sink_x_stride=sink_x_stride, sink_I=D,
+        out_dtype=flash_out_dt, kv_scale=kv_sc)
+      o_proj = self.attn_output(attn_gated)
+      if res_blocks is not None:
+        if res_new_block:
+          out_p = cuda_short_conv_step(self.conv_states[self.attn_post_conv["weight"]], o_proj, ap_cw, pos_buf, conv_hist=aph)
+          return (*res_blocks, out_p if isinstance(T, int) else out_p[:, :T])
+        rl_p = res_blocks[-1] if isinstance(T, int) else res_blocks[-1].pad_to((int(B), T_pad, D))
+        out_p = cuda_short_conv_step(self.conv_states[self.attn_post_conv["weight"]], o_proj, ap_cw, pos_buf, res_last=rl_p, conv_hist=aph)
+        return (*res_blocks[:-1], out_p if isinstance(T, int) else out_p[:, :T])
+      if res_xs is not None:
+        rxs_p = res_xs if isinstance(T, int) else res_xs.pad_to((int(res_xs.shape[0]), T_pad, int(res_xs.shape[2]), D))
+        out_p = cuda_short_conv_step(self.conv_states[self.attn_post_conv["weight"]], o_proj, ap_cw, pos_buf,
+                                     res_xs=rxs_p, new_block=res_new_block, conv_hist=aph)
+      else:
+        out_p = cuda_short_conv_step(self.conv_states[self.attn_post_conv["weight"]], o_proj, ap_cw, pos_buf, conv_hist=aph)
+      return out_p if isinstance(T, int) else out_p[:, :T]
+
     self.initial, pos = Tensor(start_pos[0]).eq(0), Tensor(start_pos[0]) + Tensor.arange(T)
     log_scale = 1 if window else (1 + ra.log_scale_alpha * ((pos + 1).float() / ra.log_scale_floor).maximum(1).log()).reshape(1, T, 1, 1)
     xq, xk, xv = (x, x, x) if x.ndim == 3 else (x[:, :, 0], x[:, :, 1], x[:, :, 2])
@@ -785,12 +1243,66 @@ class RelAttentionBlock(TransformerBlock):
     attn = sink_attention(q.transpose(1, 2), kv[:, 0], kv[:, 1], bias, sink).transpose(1, 2).reshape(B, T, -1)
     return self._conv(self.attn_post_conv, self.attn_output(attn * self.attn_gate(xq).sigmoid()))
 
-  def _feed_forward(self, x:Tensor, tokens:Tensor|None=None) -> Tensor: return self._conv(self.ffn_post_conv, super()._feed_forward(x, tokens))
+  def _feed_forward(self, x:Tensor, tokens:Tensor|None=None, res_xs:Tensor|None=None,
+                    res_blocks:tuple[Tensor, ...]|None=None) -> Tensor|tuple[Tensor, ...]:
+    if (pos_buf := getattr(self, '_pos_buf', None)) is not None and cuda_custom_kernels_supported(x.device) \
+        and hasattr(self, 'ffn_down_exps') and not hasattr(self, 'ffn_gate_shexp') and not self.config.expert_latent_dim:
+      T = x.shape[1]
+      x_down, probs = self._moe_route_and_down(x, tokens, fuse_weighted_sum=True)
+      xd_p = x_down if isinstance(T, int) else x_down.pad_to(x_down.max_shape)
+      fp_cw = getattr(self, '_ffn_post_conv_w_f32', None)
+      if fp_cw is None: fp_cw = self.ffn_post_conv["weight"].float().contiguous()
+      hists = getattr(self, '_conv_hists', None)
+      fph = hists[self.ffn_post_conv["weight"]] if hists is not None else None
+      if res_blocks is not None:
+        rl_p = res_blocks[-1] if isinstance(T, int) else res_blocks[-1].pad_to((int(x.shape[0]), int(x.max_shape[1]), int(res_blocks[-1].shape[-1])))
+        if xd_p.ndim == 3:
+          out_p = cuda_short_conv_step(self.conv_states[self.ffn_post_conv["weight"]], xd_p, fp_cw, pos_buf, res_last=rl_p, conv_hist=fph)
+        else:
+          pr_p = probs if isinstance(T, int) else probs.pad_to(probs.max_shape)
+          out_p = cuda_moe_weighted_sum_conv(xd_p, pr_p, self.conv_states[self.ffn_post_conv["weight"]], fp_cw, pos_buf, res_last=rl_p, conv_hist=fph)
+        return (*res_blocks[:-1], out_p if isinstance(T, int) else out_p[:, :T])
+      if xd_p.ndim == 3:
+        if res_xs is not None:
+          rxs_p = res_xs if isinstance(T, int) else res_xs.pad_to((int(res_xs.shape[0]), int(x.max_shape[1]), int(res_xs.shape[2]), int(res_xs.shape[3])))
+          out_p = cuda_short_conv_step(self.conv_states[self.ffn_post_conv["weight"]], xd_p, fp_cw, pos_buf,
+                                       res_xs=rxs_p, new_block=False, conv_hist=fph)
+        else:
+          out_p = cuda_short_conv_step(self.conv_states[self.ffn_post_conv["weight"]], xd_p, fp_cw, pos_buf, conv_hist=fph)
+      else:
+        pr_p = probs if isinstance(T, int) else probs.pad_to(probs.max_shape)
+        if res_xs is not None:
+          rxs_p = res_xs if isinstance(T, int) else res_xs.pad_to((int(res_xs.shape[0]), int(x.max_shape[1]), int(res_xs.shape[2]), int(res_xs.shape[3])))
+          out_p = cuda_moe_weighted_sum_conv(xd_p, pr_p, self.conv_states[self.ffn_post_conv["weight"]], fp_cw, pos_buf,
+                                             res_xs=rxs_p, new_block=False, conv_hist=fph)
+        else:
+          out_p = cuda_moe_weighted_sum_conv(xd_p, pr_p, self.conv_states[self.ffn_post_conv["weight"]], fp_cw, pos_buf, conv_hist=fph)
+      return out_p if isinstance(T, int) else out_p[:, :T]
+    return self._conv(self.ffn_post_conv, super()._feed_forward(x, tokens))
 
   def _init_state(self, x:Tensor):
+    use_fused = getattr(self, '_pos_buf', None) is not None and cuda_custom_kernels_supported(x.device)
+    b_alloc = max(int(x.shape[0]), getattr(self, '_max_batch', 1)) if use_fused else int(x.shape[0])
     if not hasattr(self, "conv_states"):
-      self.conv_states = {w: Tensor.zeros(x.shape[0], w.shape[1]-1, w.shape[0], device=x.device).clone()
+      self.conv_states = {w: (Tensor.zeros(b_alloc, w.shape[1]-1, w.shape[0], device=x.device).realize() if use_fused
+                              else Tensor.zeros(b_alloc, w.shape[1]-1, w.shape[0], device=x.device).clone())
                           for w in (c["weight"] for c in (self.attn_k_conv, self.attn_v_conv, self.attn_post_conv, self.ffn_post_conv))}
+    if use_fused and not hasattr(self, "cache_kv"):
+      if self.config.sliding_window > 0:
+        _min_kv = self.config.sliding_window + max(16, getenv("CUDA_PREFILL_CHUNK", 1024))
+        kv_len = 1 << (_min_kv - 1).bit_length()
+      else:
+        kv_len = self.config.max_context
+      if self.config.sliding_window == 0 and getattr(self, '_kv_cache', 'fp16') == 'fp8':
+        self.cache_kv = Tensor.zeros(2, b_alloc, self.config.n_kv_heads, kv_len, self.config.head_dim,
+                                     dtype=dtypes.uint8, device=x.device).realize()
+        self.cache_kv_scale = Tensor.ones(2, b_alloc, self.config.n_kv_heads, kv_len,
+                                          dtype=dtypes.float32, device=x.device).realize()
+      else:
+        self.cache_kv = Tensor.zeros(2, b_alloc, self.config.n_kv_heads, kv_len, self.config.head_dim,
+                                     dtype=dtypes.half, device=x.device).realize()
+      if self.indexer: self.indexer._init_state(x)
+      return
     super()._init_state(x)
 
 class PLELayer:
@@ -1164,10 +1676,10 @@ class GatedDeltaNetBlock(FFNBlock):
                                           axis=1 if kda else None).clone()
 
 class Transformer:
-  def __init__(self, config:TransformerConfig):
+  def __init__(self, config:TransformerConfig, max_batch:int=1, kv_cache:str="fp16"):
     dense_config = replace(config, num_experts=0, num_experts_per_tok=0, shared_expert_dim=0, hidden_dim=config.dense_hidden_dim or config.hidden_dim)
     if config.ssm: config = replace(config, qk_norm=config.head_dim)
-    self.config = config
+    self.config, self.max_batch, self.kv_cache = config, max_batch, kv_cache
     block_cls = RelAttentionBlock if config.rel_attn else MLATransformerBlock if config.kv_lora_rank > 0 else TransformerBlock
     self.blk:list[FFNBlock] = []
     last_kv_source:CompressedAttentionBlock|None = None
@@ -1198,19 +1710,127 @@ class Transformer:
     # we specialize the JIT for prefill and rollout
     self.prefill_jit = TinyJit(self.forward)
     self.rollout_jit = TinyJit(self.forward)
+    self._rollout_graph_jits: dict[int, TinyJit] = {}
+    self._rollout_graph_jit = self._rollout_graph_jits.setdefault(1, TinyJit(self._forward_graph))
+    self._pos_buf: Tensor|None = None
+    self._seed_buf: Tensor|None = None
+    self._slot_seeds: list[int] = [0] * max(max_batch, 1)
+    self._seeds_synced: bool = False
+    self._h_seeds = None
+    self._cuda_graphs: dict[int, CUDAGraphRunner] = {}
+    self._rng_step: int = 0
+    self._pf_states: dict[int, tuple] = {}
+    self._pf_taps_states: dict[int, tuple] = {}
+    self._verify_states: dict[tuple[int, int, bool], tuple] = {}
+    self._spec_enabled: bool = False
+    self._rewind_graph: GenericCUDAGraph|None = None
+    self._rewind_nkeep_buf: Tensor|None = None
+    self._h_rewind_nkeep = None
+    self._snap_desc: list[tuple[int, int, int, int, int]] | None = None
+    self._snap_bytes: int = 0
+    self._swa_ckpt_kv: list[tuple[int, int, int, int, int, int, int, int, int]] | None = None
+    self._swa_ckpt_conv: list[tuple[int, int, int, int, int]] | None = None
+    self._swa_ckpt_bytes: int = 0
+    self._full_kv_desc: list[tuple[int, int, int, int, int, int]] | None = None
+    self._full_kv_tok_bytes: int = 0
+    self.kv_block_toks: int = 1024
 
-  def forward(self, tokens:Tensor, temperature:Tensor, *start_pos:int|UOp) -> Tensor:
-    x = self.token_embd(t:=tokens.to(self.token_embd.weight.device)).float()  # (B, T, D)
-    if hasattr(self, 'token_embd_norm'): x = self.token_embd_norm(x)
+  def _forward_body(self, tokens:Tensor, start_pos:StartPos, capture_taps:bool=False, all_logits:bool=False,
+                    taps_out_buf:Tensor|None=None) -> Tensor|tuple[Tensor, Tensor]:
+    use_cuda_pad = (self._pos_buf is not None and self.config.attn_res_block_size > 0
+                    and cuda_custom_kernels_supported(self.token_embd.weight.device))
+    if use_cuda_pad and not isinstance(tokens.shape[1], int):
+      T_pad = int(tokens.max_shape[1])
+      t = tokens.pad_to((int(tokens.shape[0]), T_pad)).to(self.token_embd.weight.device)
+    else:
+      t = tokens.to(self.token_embd.weight.device)
+      T_pad = int(t.max_shape[1]) if not isinstance(t.shape[1], int) else int(t.shape[1])
+    x = self.token_embd(t).float()  # (B, T, D)
+    if hasattr(self, 'token_embd_norm'):
+      if (enw := getattr(self, '_token_embd_norm_w_f32', None)) is not None and cuda_custom_kernels_supported(x.device):
+        T_e = x.shape[1]
+        x_p = x if isinstance(T_e, int) else x.pad_to(x.max_shape)
+        en_pb = self._pos_buf if (use_cuda_pad and int(x_p.shape[0]) == 1 and int(x_p.shape[1]) > 1 and not all_logits) else None
+        x = cuda_rmsnorm(x_p, enw, self.config.norm_eps, pos_buf=en_pb)
+        if not isinstance(T_e, int): x = x[:, :T_e]
+      else:
+        x = self.token_embd_norm(x)
     if (hc:=self.config.hc) is not None: x = x.unsqueeze(2).expand(*x.shape[:2], hc.count, x.shape[-1]).contiguous()
-    elif self.config.attn_res_block_size: x = x.unsqueeze(2)
+    elif self.config.attn_res_block_size: x = (x,) if use_cuda_pad else x.unsqueeze(2)
     idx_mask, pre = None, None
-    for block in (self.looped_blk if self.config.loop else self.blk): x, idx_mask, pre = block(x, start_pos, idx_mask, t, pre)
+    taps_captured: list[Tensor] = []
+    if capture_taps and self.config.loop is not None:
+      _ = self.looped_blk
+      loop = unwrap(self.config.loop)
+      passes = self._loop_passes
+      for bi, block in enumerate(self.blk[:loop.start]):
+        if bi == 5: taps_captured.append(x[-1] if isinstance(x, tuple) else x[:, :, -1])
+        x, idx_mask, pre = block(x, start_pos, idx_mask, t, pre)
+      prelude, h, prev_pass = x, x, None
+      v_cur = loop.start
+      for pi, pblocks in enumerate(passes):
+        if pi > 0:
+          if isinstance(prelude, tuple): prev_pass, h = h[len(prelude):], prelude
+          else: prev_pass, h = h[:, :, prelude.shape[2]:].contiguous(), prelude
+        for block in pblocks:
+          if v_cur in (23, 41): taps_captured.append(h[-1] if isinstance(h, tuple) else h[:, :, -1])
+          h, idx_mask, pre = block(h, start_pos, idx_mask, t, pre, prev_pass)
+          v_cur += 1
+      x = h
+      for block in self.blk[loop.end:]:
+        x, idx_mask, pre = block(x, start_pos, idx_mask, t, pre)
+    else:
+      for block in (self.looped_blk if self.config.loop else self.blk): x, idx_mask, pre = block(x, start_pos, idx_mask, t, pre)
     if pre is not None: x = weighted_sum(x, pre)
     elif hc is not None: x = self.output_hc.mix(x)[0] if hasattr(self, 'output_hc') else x.mean(2)
-    elif self.config.attn_res_block_size: x = self.output_res_score.mix(x)
+    elif self.config.attn_res_block_size:
+      onw = getattr(self, '_output_norm_w_f32', None)
+      dev_x = x[0].device if isinstance(x, tuple) else x.device
+      if onw is not None and cuda_custom_kernels_supported(dev_x):
+        if capture_taps:
+          mix_pb = self._pos_buf if (use_cuda_pad and int(t.shape[0]) == 1 and T_pad > 1 and not all_logits) else None
+          xf_all = self.output_res_score.mix(x, post_norm_w=onw, pos_buf=mix_pb)
+          assert len(taps_captured) == 3, f"expected 3 intermediate taps, got {len(taps_captured)}"
+          taps_bf16 = cuda_pack_taps_bf16(taps_captured[0], taps_captured[1], taps_captured[2], xf_all, out_buf=taps_out_buf)
+          if all_logits:
+            return self.output(xf_all), taps_bf16
+          if use_cuda_pad and T_pad > 1:
+            return self.output(self.output_res_score.mix(x, post_norm_w=onw, last_tok_pos_buf=self._pos_buf))[:, -1], taps_bf16
+          return self.output(xf_all[:, -1:])[:, -1], taps_bf16
+        if all_logits:
+          return self.output(self.output_res_score.mix(x, post_norm_w=onw))
+        if use_cuda_pad and T_pad > 1:
+          return self.output(self.output_res_score.mix(x, post_norm_w=onw, last_tok_pos_buf=self._pos_buf))[:, -1]
+        if isinstance(x, tuple):
+          x_last = x if (isinstance(x[0].shape[1], int) and x[0].shape[1] == 1) else tuple(b[:, -1:] for b in x)
+          return self.output(self.output_res_score.mix(x_last, post_norm_w=onw))[:, -1]
+        return self.output(self.output_res_score.mix(x if (isinstance(x.shape[1], int) and x.shape[1] == 1) else x[:, -1:], post_norm_w=onw))[:, -1]
+      x = self.output_res_score.mix(x)
     # only run the output projection on the last token
-    logits = self.output(self.output_norm(x[:, -1:]))[:, -1].to(tokens.device)
+    if (onw := getattr(self, '_output_norm_w_f32', None)) is not None and cuda_custom_kernels_supported(x.device):
+      return self.output(cuda_rmsnorm(x[:, -1:], onw, self.config.norm_eps))[:, -1]
+    return self.output(self.output_norm(x[:, -1:]))[:, -1]
+
+  def _forward_graph(self, tokens:Tensor, temperature:Tensor, pos_buf:Tensor, out_buf:Tensor) -> Tensor:
+    logits = self._forward_body(tokens, (0,))
+    assert isinstance(logits, Tensor)
+    ulp = int(tokens.shape[1]) > 1
+    return cuda_sample_logits(logits, temperature, pos_buf, self.config.vocab_size, self.config.logit_softcap,
+                              out_buf=out_buf, seed_buf=self._seed_buf, use_last_pos=ulp).realize()
+
+  def _forward_prefill_taps_graph(self, tokens:Tensor, temperature:Tensor, pos_buf:Tensor, out_buf:Tensor, taps_buf:Tensor) -> None:
+    res = self._forward_body(tokens, (0,), capture_taps=True, all_logits=False, taps_out_buf=taps_buf)
+    assert isinstance(res, tuple)
+    logits, taps = res
+    sampled = cuda_sample_logits(logits, temperature, pos_buf, self.config.vocab_size, self.config.logit_softcap,
+                                 out_buf=out_buf, seed_buf=self._seed_buf, use_last_pos=True)
+    Tensor.realize(sampled, taps)
+
+  def forward(self, tokens:Tensor, temperature:Tensor, *start_pos:int|UOp) -> Tensor:
+    logits = self._forward_body(tokens, start_pos)
+    if self._pos_buf is not None and cuda_custom_kernels_supported(logits.device):
+      return cuda_sample_logits(logits, temperature.to(logits.device), self._pos_buf, self.config.vocab_size, self.config.logit_softcap).to(tokens.device)
+    logits = logits.to(tokens.device)
     if (cap:=self.config.logit_softcap): logits = (logits / cap).tanh() * cap
     # mask instead of slicing so argmax keeps a splittable width
     if (pad:=logits.shape[-1] - self.config.vocab_size): logits = logits[:, :self.config.vocab_size].pad((None, (0, pad)), value=float("-inf"))
@@ -1222,24 +1842,513 @@ class Transformer:
   def looped_blk(self) -> list[Callable]:
     loop = unwrap(self.config.loop)
     passes = [[copy.copy(b) for b in self.blk[loop.start:loop.end]] for _ in range(loop.count)]
+    self._loop_passes = passes
+    self._exec_blocks = [*self.blk[:loop.start], *(b for p in passes for b in p), *self.blk[loop.end:]]
     def run_loop(prelude:Tensor, start_pos:StartPos, idx_mask:Tensor|None, tokens:Tensor|None, pre:Tensor|None):
       h, prev_pass = prelude, None
       for i, blocks in enumerate(passes):
-        if i > 0: prev_pass, h = h[:, :, prelude.shape[2]:], prelude
+        if i > 0:
+          if isinstance(prelude, tuple): prev_pass, h = h[len(prelude):], prelude
+          else: prev_pass, h = h[:, :, prelude.shape[2]:].contiguous(), prelude
         for block in blocks: h, idx_mask, pre = block(h, start_pos, idx_mask, tokens, pre, prev_pass)
       return h, idx_mask, pre
     return [*self.blk[:loop.start], run_loop, *self.blk[loop.end:]]
+
+  def _all_exec_blocks(self) -> list:
+    if self.config.loop and not hasattr(self, '_exec_blocks'): _ = self.looped_blk
+    return getattr(self, '_exec_blocks', list(self.blk))
+
+  def _ensure_snap_desc(self) -> None:
+    if self._snap_desc is not None: return
+    desc: list[tuple[int, int, int, int, int]] = []
+    swa_ckpt_kv: list[tuple[int, int, int, int, int, int, int, int, int]] = []
+    swa_ckpt_conv: list[tuple[int, int, int, int, int]] = []
+    full_desc: list[tuple[int, int, int, int, int, int]] = []
+    off, ckpt_off, full_tok_bytes = 0, 0, 0
+    def _ptr(t:Tensor) -> int:
+      p = t.uop.buffer._buf
+      return int(p.value) if hasattr(p, 'value') else int(p)
+    for blk in self._all_exec_blocks():
+      if isinstance(blk, RelAttentionBlock):
+        if hasattr(blk, 'cache_kv'):
+          kv = blk.cache_kv
+          b_alloc = int(kv.shape[1])
+          n_kv_heads = int(kv.shape[2])
+          kv_len = int(kv.shape[3])
+          tok_bytes = int(kv.shape[4]) * kv.dtype.itemsize
+          head_stride = kv_len * tok_bytes
+          slot_stride = n_kv_heads * head_stride
+          kv_stride = b_alloc * slot_stride
+          bp = _ptr(kv)
+          if blk.config.sliding_window > 0:
+            desc.append((bp, 0, slot_stride, slot_stride, off)); off += slot_stride
+            desc.append((bp, kv_stride, slot_stride, slot_stride, off)); off += slot_stride
+            win = min(int(blk.config.sliding_window), kv_len)
+            swa_ckpt_kv.append((bp, kv_stride, slot_stride, head_stride, n_kv_heads, kv_len, win, tok_bytes, ckpt_off))
+            ckpt_off += 2 * n_kv_heads * win * tok_bytes
+          else:
+            full_desc.append((bp, kv_stride, slot_stride, head_stride, n_kv_heads, tok_bytes))
+            full_tok_bytes += 2 * n_kv_heads * tok_bytes
+            if hasattr(blk, 'cache_kv_scale'):
+              sc = blk.cache_kv_scale
+              sc_kv_len = int(sc.shape[3])
+              full_desc.append((_ptr(sc), b_alloc * n_kv_heads * sc_kv_len * 4, n_kv_heads * sc_kv_len * 4, sc_kv_len * 4, n_kv_heads, 4))
+              full_tok_bytes += 2 * n_kv_heads * 4
+        if hasattr(blk, 'conv_states'):
+          for st in blk.conv_states.values():
+            slot_bytes = int(st.shape[1]) * int(st.shape[2]) * st.dtype.itemsize
+            stp = _ptr(st)
+            desc.append((stp, 0, slot_bytes, slot_bytes, off)); off += slot_bytes
+            swa_ckpt_conv.append((stp, 0, slot_bytes, slot_bytes, ckpt_off)); ckpt_off += slot_bytes
+    self._snap_desc, self._snap_bytes = desc, off
+    self._swa_ckpt_kv, self._swa_ckpt_conv, self._swa_ckpt_bytes = swa_ckpt_kv, swa_ckpt_conv, ckpt_off
+    self._full_kv_desc, self._full_kv_tok_bytes = full_desc, full_tok_bytes
+
+  @property
+  def swa_snap_bytes(self) -> int:
+    self._ensure_snap_desc()
+    return self._snap_bytes
+
+  @property
+  def swa_ckpt_bytes(self) -> int:
+    self._ensure_snap_desc()
+    return self._swa_ckpt_bytes
+
+  @property
+  def full_kv_block_bytes(self) -> int:
+    self._ensure_snap_desc()
+    return self._full_kv_tok_bytes * self.kv_block_toks
+
+  def alloc_slot_snapshot(self) -> Tensor:
+    assert self._pos_buf is not None
+    self._ensure_snap_desc()
+    return Tensor.zeros(max(self._snap_bytes, 1), dtype=dtypes.uint8, device=self._pos_buf.device).realize()
+
+  def alloc_swa_checkpoint(self) -> Tensor:
+    assert self._pos_buf is not None
+    self._ensure_snap_desc()
+    return Tensor.zeros(max(self._swa_ckpt_bytes, 1), dtype=dtypes.uint8, device=self._pos_buf.device).realize()
+
+  def alloc_full_kv_block(self) -> Tensor:
+    assert self._pos_buf is not None
+    self._ensure_snap_desc()
+    return Tensor.zeros(max(self._full_kv_tok_bytes * self.kv_block_toks, 1), dtype=dtypes.uint8, device=self._pos_buf.device).realize()
+
+  def _copy_checkpoint(self, slot_id:int, swa_buf:Tensor, kv_blocks:list[tuple[int, int, Tensor]],
+                       to_ckpt:bool, skip_full_toks:int=0, swa_pos:int|None=None) -> None:
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+    assert self._pos_buf is not None
+    self._ensure_snap_desc()
+    assert self._snap_desc is not None and self._full_kv_desc is not None
+    dev = Device[self._pos_buf.device]
+    dev.synchronize()
+    stream = dev.streams[0]
+    check(cuda.cuCtxSetCurrent(dev.context))
+    def _ptr(t:Tensor) -> int:
+      p = t.uop.buffer._buf
+      return int(p.value) if hasattr(p, 'value') else int(p)
+    snap_ptr = _ptr(swa_buf)
+    if swa_pos is not None:
+      assert self._swa_ckpt_kv is not None and self._swa_ckpt_conv is not None
+      for base_ptr, kv_stride, slot_stride, head_stride, n_kv_heads, kv_len, win, tok_bytes, ckpt_off in self._swa_ckpt_kv:
+        p_lo = max(0, swa_pos - win)
+        n_live = swa_pos - p_lo
+        if n_live <= 0: continue
+        s0 = p_lo % kv_len
+        len1 = min(n_live, kv_len - s0)
+        len2 = n_live - len1
+        b1, b2 = len1 * tok_bytes, len2 * tok_bytes
+        s0_bytes = s0 * tok_bytes
+        win_bytes = win * tok_bytes
+        for kv_i in (0, 1):
+          kv_base = base_ptr + kv_i * kv_stride + slot_id * slot_stride
+          for h in range(n_kv_heads):
+            head_ptr = kv_base + h * head_stride
+            dst_off = ckpt_off + (kv_i * n_kv_heads + h) * win_bytes
+            if to_ckpt:
+              check(cuda.cuMemcpyDtoDAsync_v2(snap_ptr + dst_off, head_ptr + s0_bytes, b1, stream))
+              if b2 > 0: check(cuda.cuMemcpyDtoDAsync_v2(snap_ptr + dst_off + b1, head_ptr, b2, stream))
+            else:
+              check(cuda.cuMemcpyDtoDAsync_v2(head_ptr + s0_bytes, snap_ptr + dst_off, b1, stream))
+              if b2 > 0: check(cuda.cuMemcpyDtoDAsync_v2(head_ptr, snap_ptr + dst_off + b1, b2, stream))
+      for base_ptr, base_off, slot_stride, nbytes, c_off in self._swa_ckpt_conv:
+        slot_ptr = base_ptr + base_off + slot_id * slot_stride
+        if to_ckpt: check(cuda.cuMemcpyDtoDAsync_v2(snap_ptr + c_off, slot_ptr, nbytes, stream))
+        else: check(cuda.cuMemcpyDtoDAsync_v2(slot_ptr, snap_ptr + c_off, nbytes, stream))
+    else:
+      for base_ptr, base_off, slot_stride, nbytes, snap_off in self._snap_desc:
+        slot_ptr = base_ptr + base_off + slot_id * slot_stride
+        if to_ckpt: check(cuda.cuMemcpyDtoDAsync_v2(snap_ptr + snap_off, slot_ptr, nbytes, stream))
+        else: check(cuda.cuMemcpyDtoDAsync_v2(slot_ptr, snap_ptr + snap_off, nbytes, stream))
+    for tok_start, tok_len, blk_buf in kv_blocks:
+      if not to_ckpt and tok_start + tok_len <= skip_full_toks: continue
+      assert 0 < tok_len <= self.kv_block_toks
+      blk_ptr = _ptr(blk_buf)
+      blk_off = 0
+      for base_ptr, kv_stride, slot_stride, head_stride, n_kv_heads, tok_bytes in self._full_kv_desc:
+        copy_bytes = tok_len * tok_bytes
+        tok_byte_off = tok_start * tok_bytes
+        for kv_i in (0, 1):
+          kv_base = base_ptr + kv_i * kv_stride + slot_id * slot_stride + tok_byte_off
+          for h in range(n_kv_heads):
+            slot_ptr = kv_base + h * head_stride
+            if to_ckpt: check(cuda.cuMemcpyDtoDAsync_v2(blk_ptr + blk_off, slot_ptr, copy_bytes, stream))
+            else: check(cuda.cuMemcpyDtoDAsync_v2(slot_ptr, blk_ptr + blk_off, copy_bytes, stream))
+            blk_off += copy_bytes
+    check(cuda.cuStreamSynchronize(stream))
+
+  def save_checkpoint(self, slot_id:int, swa_buf:Tensor, kv_blocks:list[tuple[int, int, Tensor]], swa_pos:int|None=None) -> None:
+    self._copy_checkpoint(slot_id, swa_buf, kv_blocks, True, swa_pos=swa_pos)
+
+  def restore_checkpoint(self, slot_id:int, swa_buf:Tensor, kv_blocks:list[tuple[int, int, Tensor]], skip_full_toks:int=0, swa_pos:int|None=None) -> None:
+    self._copy_checkpoint(slot_id, swa_buf, kv_blocks, False, skip_full_toks=skip_full_toks, swa_pos=swa_pos)
+
+  def snapshot_slot(self, slot_id:int, snap_buf:Tensor) -> None:
+    self._copy_checkpoint(slot_id, snap_buf, [], True)
+
+  def restore_slot(self, slot_id:int, snap_buf:Tensor) -> None:
+    self._copy_checkpoint(slot_id, snap_buf, [], False)
+
+  def _ensure_pf_bufs(self, chunk_size:int):
+    import ctypes
+    assert self._pos_buf is not None
+    st = self._pf_states.get(chunk_size)
+    if st is None:
+      dev = self._pos_buf.device
+      tok_buf = Tensor.zeros(1, chunk_size, dtype=dtypes.int32, device=dev).realize()
+      temp_buf = Tensor.zeros(1, dtype=dtypes.float32, device=dev).realize()
+      out_buf = Tensor.zeros(1, 1, dtype=dtypes.int32, device=dev).realize()
+      h_tok = (ctypes.c_int32 * chunk_size)()
+      h_pos = (ctypes.c_int32 * 4)()
+      h_temp = (ctypes.c_float * 1)()
+      h_out = (ctypes.c_int32 * 1)()
+      pf_jit = TinyJit(self._forward_graph)
+      st = (pf_jit, tok_buf, temp_buf, out_buf, h_tok, h_pos, h_temp, h_out)
+      self._pf_states[chunk_size] = st
+    return st
+
+  def _write_seeds(self, slot_ids:list[int], seeds:list[int]|None) -> None:
+    if seeds is None or self._seed_buf is None: return
+    changed = False
+    for s, sd in zip(slot_ids, seeds):
+      v = int(sd) & 0xffffffffffffffff
+      if self._slot_seeds[s] != v:
+        self._slot_seeds[s] = v
+        changed = True
+    if not changed and self._seeds_synced: return
+    import ctypes
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+    if self._h_seeds is None:
+      self._h_seeds = (ctypes.c_int32 * (len(self._slot_seeds) * 2))()
+    for i, sd in enumerate(self._slot_seeds):
+      lo = sd & 0xffffffff
+      hi = (sd >> 32) & 0xffffffff
+      self._h_seeds[i * 2 + 0] = lo if lo < 0x80000000 else lo - 0x100000000
+      self._h_seeds[i * 2 + 1] = hi if hi < 0x80000000 else hi - 0x100000000
+    dev = Device[self._seed_buf.device]
+    check(cuda.cuCtxSetCurrent(dev.context))
+    check(cuda.cuMemcpyHtoDAsync_v2(self._seed_buf.uop.buffer._buf, ctypes.addressof(self._h_seeds), len(self._slot_seeds) * 8, dev.streams[0]))
+    self._seeds_synced = True
+
+  def enable_speculative(self, max_t_ver:int=16) -> None:
+    if self._spec_enabled: return
+    assert self._pos_buf is not None
+    dev = self._pos_buf.device
+    hist_len = max(11, int(max_t_ver) + 3)
+    self._conv_hist_len = hist_len
+    def _ptr(t:Tensor) -> int:
+      p = t.uop.buffer._buf
+      return int(p.value) if hasattr(p, 'value') else int(p)
+    state_ptrs: list[int] = []
+    hist_ptrs: list[int] = []
+    site_cs: list[int] = []
+    for blk in self._all_exec_blocks():
+      if isinstance(blk, RelAttentionBlock):
+        assert hasattr(blk, 'conv_states'), "call warmup_batched() before enable_speculative()"
+        b_alloc = int(next(iter(blk.conv_states.values())).shape[0])
+        hists: dict[Tensor, Tensor] = {}
+        for w, st in blk.conv_states.items():
+          C = int(st.shape[2])
+          hb = Tensor.zeros(b_alloc, hist_len, C, dtype=dtypes.float32, device=dev).realize()
+          hists[w] = hb
+          state_ptrs.append(_ptr(st))
+          hist_ptrs.append(_ptr(hb))
+          site_cs.append(C)
+        blk._conv_hists = hists
+    n_sites = len(state_ptrs)
+    assert n_sites > 0
+    self._rewind_state_ptrs = Tensor.zeros(n_sites, dtype=dtypes.uint64, device=dev).realize()
+    self._rewind_hist_ptrs = Tensor.zeros(n_sites, dtype=dtypes.uint64, device=dev).realize()
+    self._rewind_site_c = Tensor.zeros(n_sites, dtype=dtypes.int32, device=dev).realize()
+    cuda_write_u64_buf(self._rewind_state_ptrs, tuple(state_ptrs))
+    cuda_write_u64_buf(self._rewind_hist_ptrs, tuple(hist_ptrs))
+    cuda_write_i32_buf(self._rewind_site_c, tuple(site_cs))
+    mb = max(self.max_batch, 1)
+    import ctypes
+    self._rewind_nkeep_buf = Tensor.zeros(mb, dtype=dtypes.int32, device=dev).realize()
+    self._h_rewind_nkeep = (ctypes.c_int32 * mb)()
+    self._rewind_dummy = Tensor.zeros(1, dtype=dtypes.int32, device=dev).realize()
+    @TinyJit
+    def _jit_rewind():
+      cuda_conv_rewind_batch(self._rewind_state_ptrs, self._rewind_hist_ptrs, self._rewind_site_c,
+                             self._rewind_nkeep_buf, n_sites, mb, dummy_buf=self._rewind_dummy, hist_len=hist_len).realize()
+    self._rewind_graph = GenericCUDAGraph(dev, _jit_rewind)
+    self._spec_enabled = True
+
+  def rewind_conv_states(self, slot_ids:list[int], n_keeps:list[int], t_ver:int=8) -> None:
+    assert self._spec_enabled and self._rewind_nkeep_buf is not None and self._rewind_graph is not None and self._h_rewind_nkeep is not None
+    mb = max(self.max_batch, 1)
+    for i in range(mb): self._h_rewind_nkeep[i] = 0
+    need = False
+    for s, nk in zip(slot_ids, n_keeps):
+      if 1 <= nk < t_ver:
+        self._h_rewind_nkeep[s] = int(nk)
+        need = True
+    if not need: return
+    import ctypes
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+    dev = Device[self._rewind_nkeep_buf.device]
+    check(cuda.cuCtxSetCurrent(dev.context))
+    check(cuda.cuMemcpyHtoDAsync_v2(self._rewind_nkeep_buf.uop.buffer._buf, ctypes.addressof(self._h_rewind_nkeep), mb * 4, dev.streams[0]))
+    self._rewind_graph.run()
+
+  def _ensure_pf_taps_bufs(self, chunk_size:int):
+    import ctypes
+    assert self._pos_buf is not None
+    st = self._pf_taps_states.get(chunk_size)
+    if st is None:
+      dev = self._pos_buf.device
+      tok_buf = Tensor.zeros(1, chunk_size, dtype=dtypes.int32, device=dev).realize()
+      temp_buf = Tensor.zeros(1, dtype=dtypes.float32, device=dev).realize()
+      out_buf = Tensor.zeros(1, 1, dtype=dtypes.int32, device=dev).realize()
+      taps_buf = Tensor.zeros(1, chunk_size, 4, self.config.dim, dtype=dtypes.bfloat16, device=dev).realize()
+      h_tok = (ctypes.c_int32 * chunk_size)()
+      h_pos = (ctypes.c_int32 * 4)()
+      h_temp = (ctypes.c_float * 1)()
+      h_out = (ctypes.c_int32 * 1)()
+      pf_jit = TinyJit(self._forward_prefill_taps_graph)
+      st = (pf_jit, tok_buf, temp_buf, out_buf, taps_buf, h_tok, h_pos, h_temp, h_out)
+      self._pf_taps_states[chunk_size] = st
+    return st
+
+  def _ensure_verify_state(self, B_use:int, T_ver:int=8, reject:bool=False):
+    import ctypes
+    assert self._pos_buf is not None and self._spec_enabled
+    key = (B_use, T_ver, bool(reject))
+    st = self._verify_states.get(key)
+    if st is None:
+      dev = self._pos_buf.device
+      tok_buf = Tensor.zeros(B_use, T_ver, dtype=dtypes.int32, device=dev).realize()
+      temp_buf = Tensor.zeros(B_use, dtype=dtypes.float32, device=dev).realize()
+      out_buf = Tensor.zeros(B_use, T_ver, dtype=dtypes.int32, device=dev).realize()
+      taps_buf = Tensor.zeros(B_use, T_ver, 4, self.config.dim, dtype=dtypes.bfloat16, device=dev).realize()
+      cand_depth = 7 if T_ver <= 8 else (T_ver - 1)
+      cand_ids_buf = Tensor.zeros(B_use, cand_depth, 16, dtype=dtypes.int32, device=dev).realize() if reject else None
+      cand_probs_buf = Tensor.zeros(B_use, cand_depth, 16, dtype=dtypes.float32, device=dev).realize() if reject else None
+      h_tok = (ctypes.c_int32 * (B_use * T_ver))()
+      h_pos = (ctypes.c_int32 * 16)()
+      h_temp = (ctypes.c_float * B_use)()
+      h_out = (ctypes.c_int32 * (B_use * T_ver))()
+      @TinyJit
+      def _jit_ver():
+        res = self._forward_body(tok_buf, (0,), capture_taps=True, all_logits=True, taps_out_buf=taps_buf)
+        assert isinstance(res, tuple)
+        logits, taps = res
+        if reject:
+          assert cand_ids_buf is not None and cand_probs_buf is not None
+          sampled = cuda_verify_reject_sample(
+            logits, tok_buf, cand_ids_buf, cand_probs_buf, temp_buf, self._pos_buf,
+            self.config.vocab_size, self.config.logit_softcap,
+            out_buf=out_buf, seed_buf=self._seed_buf, cand_depth=cand_depth)
+        else:
+          sampled = cuda_sample_logits(
+            logits, temp_buf, self._pos_buf, self.config.vocab_size, self.config.logit_softcap,
+            out_buf=out_buf, seed_buf=self._seed_buf, use_last_pos=False)
+        Tensor.realize(sampled, taps)
+      vgraph = GenericCUDAGraph(dev, _jit_ver)
+      st = (vgraph, tok_buf, temp_buf, out_buf, taps_buf, cand_ids_buf, cand_probs_buf, h_tok, h_pos, h_temp, h_out)
+      self._verify_states[key] = st
+    return st
+
+  def prefill_slot(self, tokens:list[int], start_pos:int, slot_id:int, temperature:float=1.0, chunk_size:int|None=None,
+                   cut_points:list[int]|None=None, on_cut:Callable[[int], None]|None=None,
+                   on_taps:Callable[[Tensor, int, int], None]|None=None, seed:int|None=None) -> int:
+    import ctypes
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+    assert self._pos_buf is not None and 0 <= start_pos < len(tokens)
+    self._write_seeds([slot_id], [seed] if seed is not None else None)
+    cs = chunk_size or getenv("CUDA_PREFILL_CHUNK", 1024)
+    cs_small = getenv("CUDA_PREFILL_CHUNK_SMALL", 256)
+    cs_tiny = getenv("CUDA_PREFILL_CHUNK_TINY", 64)
+    cuts = sorted(c for c in set(cut_points or ()) if start_pos < c < len(tokens))
+    cut_idx = 0
+    tap_start_pos = max(0, len(tokens) - 2048)
+    dev = Device[self._pos_buf.device]
+    stream = dev.streams[0]
+    sp = start_pos
+    last_out_buf, last_h_out = None, None
+    while sp < len(tokens):
+      next_stop = cuts[cut_idx] if cut_idx < len(cuts) else len(tokens)
+      rem = next_stop - sp
+      want_taps_rem1 = (on_taps is not None and sp >= tap_start_pos)
+      if rem == 1 and not want_taps_rem1 and next_stop == len(tokens):
+        return self.decode_step_slots([slot_id], [tokens[sp]], [sp], [temperature])[0]
+      if rem == 1 and not want_taps_rem1:
+        _ = self.decode_step_slots([slot_id], [tokens[sp]], [sp], [0.0])
+        sp += 1
+      else:
+        if 0 < cs_tiny < cs_small and cs_tiny < cs and rem <= cs_tiny: cs_use = cs_tiny
+        elif 0 < cs_small < cs and rem <= cs_small: cs_use = cs_small
+        else: cs_use = cs
+        nt = min(cs_use, rem)
+        want_taps = (on_taps is not None and (sp + nt) > tap_start_pos)
+        if want_taps:
+          pf_jit, tok_buf, temp_buf, out_buf, taps_buf, h_tok, h_pos, h_temp, h_out = self._ensure_pf_taps_bufs(cs_use)
+        else:
+          pf_jit, tok_buf, temp_buf, out_buf, h_tok, h_pos, h_temp, h_out = self._ensure_pf_bufs(cs_use)
+          taps_buf = None
+        check(cuda.cuCtxSetCurrent(dev.context))
+        for i in range(nt): h_tok[i] = int(tokens[sp + i])
+        if nt < cs_use: ctypes.memset(ctypes.addressof(h_tok) + nt * 4, 0, (cs_use - nt) * 4)
+        h_pos[0], h_pos[1], h_pos[2], h_pos[3] = int(sp), int(nt), self._rng_step, int(slot_id)
+        self._rng_step = (self._rng_step + 1) & 0x7fffffff
+        h_temp[0] = float(temperature)
+        check(cuda.cuMemcpyHtoDAsync_v2(tok_buf.uop.buffer._buf, ctypes.addressof(h_tok), cs_use * 4, stream))
+        check(cuda.cuMemcpyHtoDAsync_v2(self._pos_buf.uop.buffer._buf, ctypes.addressof(h_pos), 16, stream))
+        check(cuda.cuMemcpyHtoDAsync_v2(temp_buf.uop.buffer._buf, ctypes.addressof(h_temp), 4, stream))
+        if want_taps:
+          assert taps_buf is not None and on_taps is not None
+          pf_jit(tok_buf, temp_buf, self._pos_buf, out_buf, taps_buf)
+          on_taps(taps_buf, sp, nt)
+        else:
+          pf_jit(tok_buf, temp_buf, self._pos_buf, out_buf)
+        last_out_buf, last_h_out = out_buf, h_out
+        sp += nt
+      if sp == next_stop and next_stop < len(tokens):
+        if on_cut is not None: on_cut(sp)
+        cut_idx += 1
+    assert last_out_buf is not None and last_h_out is not None
+    check(cuda.cuCtxSetCurrent(dev.context))
+    check(cuda.cuMemcpyDtoHAsync_v2(ctypes.addressof(last_h_out), last_out_buf.uop.buffer._buf, 4, stream))
+    check(cuda.cuStreamSynchronize(stream))
+    return int(last_h_out[0])
+
+  def decode_step_slots(self, slot_ids:list[int], tok_vals:list[int], positions:list[int], temps:list[float],
+                        seeds:list[int]|None=None) -> list[int]:
+    assert self._pos_buf is not None and 1 <= len(slot_ids) <= self.max_batch
+    self._write_seeds(slot_ids, seeds)
+    B_use = len(slot_ids)
+    runner = self._cuda_graphs.get(B_use)
+    if runner is None: runner = self._cuda_graphs[B_use] = CUDAGraphRunner(self._pos_buf.device, B_use, pos_buf=self._pos_buf)
+    jit_fn = self._rollout_graph_jits.setdefault(B_use, TinyJit(self._forward_graph))
+    if B_use == 1:
+      return runner.run(jit_fn, [int(tok_vals[0])], int(positions[0]), float(temps[0]), slot_id=int(slot_ids[0]))
+    return runner.run(jit_fn, [int(v) for v in tok_vals], [int(p) for p in positions], [float(t) for t in temps],
+                      slot_ids=[int(s) for s in slot_ids])
+
+  def verify_step_slots(self, slot_ids:list[int], tok_blocks:list[list[int]], positions:list[int], temps:list[float],
+                        seeds:list[int]|None=None, t_ver:int=8,
+                        cand_ids_src:Tensor|None=None, cand_probs_src:Tensor|None=None) -> tuple[list[list[int]], Tensor]:
+    import ctypes
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+    assert self._pos_buf is not None and self._spec_enabled and 1 <= len(slot_ids) <= self.max_batch
+    self._write_seeds(slot_ids, seeds)
+    B_use = len(slot_ids)
+    T_ver = int(t_ver)
+    assert T_ver in (2, 4, 8, 12, 16)
+    use_reject = (cand_ids_src is not None and cand_probs_src is not None)
+    cand_depth = 7 if T_ver <= 8 else (T_ver - 1)
+    vgraph, tok_buf, temp_buf, out_buf, taps_buf, cand_ids_buf, cand_probs_buf, h_tok, h_pos, h_temp, h_out = self._ensure_verify_state(B_use, T_ver, reject=use_reject)
+    dev = Device[self._pos_buf.device]
+    stream = dev.streams[0]
+    check(cuda.cuCtxSetCurrent(dev.context))
+    if B_use == 1:
+      blk = tok_blocks[0]
+      assert len(blk) == T_ver
+      for t_i in range(T_ver): h_tok[t_i] = int(blk[t_i])
+      h_pos[0], h_pos[1], h_pos[2], h_pos[3] = int(positions[0]), T_ver, self._rng_step, int(slot_ids[0])
+      h_temp[0] = float(temps[0])
+      pos_nbytes = 16
+    else:
+      h_pos[0], h_pos[1], h_pos[2], h_pos[3] = 0, T_ver, self._rng_step, 2
+      for bi, (s, blk, p, tp) in enumerate(zip(slot_ids, tok_blocks, positions, temps)):
+        assert len(blk) == T_ver
+        for t_i in range(T_ver): h_tok[bi * T_ver + t_i] = int(blk[t_i])
+        h_pos[4 + bi] = int(p)
+        h_pos[4 + B_use + bi] = int(s)
+        h_temp[bi] = float(tp)
+      pos_nbytes = (4 + 2 * B_use) * 4
+    self._rng_step = (self._rng_step + 1) & 0x7fffffff
+    check(cuda.cuMemcpyHtoDAsync_v2(tok_buf.uop.buffer._buf, ctypes.addressof(h_tok), B_use * T_ver * 4, stream))
+    check(cuda.cuMemcpyHtoDAsync_v2(self._pos_buf.uop.buffer._buf, ctypes.addressof(h_pos), pos_nbytes, stream))
+    check(cuda.cuMemcpyHtoDAsync_v2(temp_buf.uop.buffer._buf, ctypes.addressof(h_temp), B_use * 4, stream))
+    if use_reject:
+      assert cand_ids_buf is not None and cand_probs_buf is not None and cand_ids_src is not None and cand_probs_src is not None
+      nbytes_c = B_use * cand_depth * 16 * 4
+      check(cuda.cuMemcpyDtoDAsync_v2(cand_ids_buf.uop.buffer._buf, cand_ids_src.uop.buffer._buf, nbytes_c, stream))
+      check(cuda.cuMemcpyDtoDAsync_v2(cand_probs_buf.uop.buffer._buf, cand_probs_src.uop.buffer._buf, nbytes_c, stream))
+    vgraph.run()
+    check(cuda.cuMemcpyDtoHAsync_v2(ctypes.addressof(h_out), out_buf.uop.buffer._buf, B_use * T_ver * 4, stream))
+    check(cuda.cuStreamSynchronize(stream))
+    return [[int(h_out[bi * T_ver + t_i]) for t_i in range(T_ver)] for bi in range(B_use)], taps_buf
+
+  def warmup_batched(self, chunk_size:int|None=None):
+    cs = chunk_size or getenv("CUDA_PREFILL_CHUNK", 1024)
+    cs_small = getenv("CUDA_PREFILL_CHUNK_SMALL", 256)
+    cs_tiny = getenv("CUDA_PREFILL_CHUNK_TINY", 64)
+    # 3 large-chunk prefill calls capture cs JIT and allocate max_batch KV/conv states
+    large_len = (cs_small + 2) if (0 < cs_small < cs) else 2
+    for _ in range(3): self.prefill_slot([0] * large_len, 0, 0, temperature=0.0, chunk_size=cs)
+    # 3 small-chunk prefill calls capture cs_small JIT for medium turns & tails
+    if 0 < cs_small < cs:
+      small_len = (cs_tiny + 2) if (0 < cs_tiny < cs_small) else 2
+      for _ in range(3): self.prefill_slot([0] * small_len, 0, 0, temperature=0.0, chunk_size=cs)
+    # 3 tiny-chunk prefill calls capture cs_tiny JIT for fast tool responses (<=64 tok)
+    if 0 < cs_tiny < cs_small and cs_tiny < cs:
+      for _ in range(3): self.prefill_slot([0, 0], 0, 0, temperature=0.0, chunk_size=cs)
+    # 3 B=1 decode calls capture B=1 CUDA Graph
+    for _ in range(3): self.decode_step_slots([0], [0], [0], [0.0])
+    # 3 decode calls per B in 2..max_batch capture native B=2,3,4 CUDA Graphs
+    for b_sz in range(2, self.max_batch + 1):
+      bs = list(range(b_sz))
+      for _ in range(3): self.decode_step_slots(bs, [0] * b_sz, [0] * b_sz, [1.0] * b_sz)
 
   def __call__(self, tokens:Tensor, start_pos:StartPos, temperature:Tensor) -> Tensor:
     assert len(start_pos) in (1, tokens.shape[0]), "expected one shared position or one position per batch row"
     if self._position_count is None: self._position_count = len(start_pos)
     assert len(start_pos) == self._position_count, "position count is fixed for this model"
+    if self._pos_buf is not None and len(start_pos) == 1:
+      pos_int = start_pos[0] if isinstance(start_pos[0], int) else int(start_pos[0].arg.val)
+      is_decode = isinstance(tokens.shape[1], int) and tokens.shape[1] == 1
+      if is_decode and getenv("CUDA_GRAPH", 1):
+        B = int(tokens.shape[0])
+        runner = self._cuda_graphs.get(B)
+        if runner is None:
+          runner = self._cuda_graphs[B] = CUDAGraphRunner(self._pos_buf.device, B, pos_buf=self._pos_buf)
+        tok_vals = getattr(tokens, "_host_toks", None)
+        if tok_vals is None: tok_vals = [int(v) for v in tokens.flatten().tolist()]
+        temp_val = getattr(temperature, "_host_val", None)
+        if temp_val is None:
+          temp_val = float(temperature.item())
+          temperature._host_val = temp_val
+        jit_fn = self._rollout_graph_jits.setdefault(B, TinyJit(self._forward_graph))
+        next_toks = runner.run(jit_fn, tok_vals, pos_int, temp_val)
+        runner.out_buf._host_toks = next_toks
+        return runner.out_buf
+      n_tok_int = int(tokens.shape[1]) if isinstance(tokens.shape[1], int) else int(tokens.shape[1].arg.val)
+      cuda_write_i32_buf(self._pos_buf, (pos_int, n_tok_int, self._rng_step, 0))
+      self._rng_step = (self._rng_step + 1) & 0x7fffffff
     positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
     return (self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit)(tokens.contiguous(), temperature, *positions)
 
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None,
-                realize=bool(getenv("REALIZE", 0)), shard:int=1) -> tuple[Transformer, dict]:
+                realize=bool(getenv("REALIZE", 0)), shard:int=1, max_batch:int=1, kv_cache:str="fp16") -> tuple[Transformer, dict]:
     # TODO: remove the need for copy to default device
     kv, entries = gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf)
     arch = kv['general.architecture']
@@ -1407,7 +2516,7 @@ class Transformer:
         'attention.relative_clip', 'attention.log_scale_floor', 'attention.log_scale_alpha', 'shortconv.l_cache')))
         if f'{arch}.attention.relative_length' in kv else None, attn_res_normed=arch == 'inkling2_loop',
       loop=LoopConfig(*(kv[f'{arch}.loop.{k}'] for k in ('start', 'end', 'count', 'gate_rank'))) if f'{arch}.loop.count' in kv else None)
-    model = Transformer(config)
+    model = Transformer(config, max_batch=max_batch, kv_cache=kv_cache)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
     scales = {k.removesuffix('.scale'): state_dict.pop(k) for k in list(state_dict) if k.endswith('.scale')}
     nn.state.load_state_dict(model, state_dict, verbose=False, consume=True, realize=False)  # NOTE: rope_freqs.weight (32,) is unused
@@ -1417,11 +2526,192 @@ class Transformer:
       for s in (params:=nn.state.get_parameters(model)): s.replace(s.contiguous())
       Tensor.realize(*params)
     for i in config.ple.layers if config.ple else (): model.blk[i].ple.table = GGUFPackedTable(unwrap(ple_entry))
+    if shard == 1 and cuda_custom_kernels_supported(devices[0]):
+      if getenv("CUDA_FP8_WEIGHTS", 1): model.quantize_cuda_fp8_weights(devices[0])
+      model.prepare_cuda_fast_path(devices[0])
     return model, kv
+
+  def prepare_cuda_fast_path(self, device:str):
+    use_rel = self.config.rel_attn is not None and getenv("CUDA_FUSED_REL_ATTN", 1)
+    if use_rel:
+      self._pos_buf = Tensor.zeros(16, dtype=dtypes.int32, device=device).realize()
+      self._seed_buf = Tensor.zeros(max(self.max_batch, 1) * 2, dtype=dtypes.int32, device=device).realize()
+    for blk in self.blk:
+      blk._max_batch = self.max_batch
+      blk._kv_cache = self.kv_cache
+    to_realize: list[Tensor] = []
+    def prep_res(ar):
+      if ar is not None and isinstance(ar, AttentionResidual):
+        ar._weight_f32 = ar.weight.float().contiguous()
+        to_realize.append(ar._weight_f32)
+    if hasattr(self, 'output_res_score'): prep_res(self.output_res_score)
+    if hasattr(self, 'token_embd_norm') and isinstance(self.token_embd_norm, nn.RMSNorm):
+      self._token_embd_norm_w_f32 = self.token_embd_norm.weight.float().contiguous()
+      to_realize.append(self._token_embd_norm_w_f32)
+    if isinstance(self.output_norm, nn.RMSNorm):
+      self._output_norm_w_f32 = self.output_norm.weight.float().contiguous()
+      to_realize.append(self._output_norm_w_f32)
+    fold_sink = bool(getenv("CUDA_FP8_SINK", 0))
+    use_soa = bool(getenv("CUDA_NVFP4_SOA", 1))
+    for blk in self.blk:
+      if hasattr(blk, 'exp_probs_b'):
+        blk._exp_bias_f32 = blk.exp_probs_b["bias"].float().contiguous()
+        to_realize.append(blk._exp_bias_f32)
+      repacked_any = False
+      for attr_name, attr in vars(blk).items():
+        if isinstance(attr, ExpertWeights):
+          if use_rel: attr._pos_buf = self._pos_buf
+          if not attr._quant_checked: attr.set_quantized()
+          if attr.scale is not None:
+            attr._scale_f32 = attr.scale.float().clone()
+            to_realize.append(attr._scale_f32)
+          if use_soa and attr.ggml_type == 40 and getattr(attr, 'packed', None) is not None and attr.in_features % 64 == 0:
+            E_, O_, I_ = (int(d) for d in attr.weight.shape)
+            is_paired = (attr_name == "ffn_gate_up_exps" and O_ % 32 == 0)
+            if O_ % (32 if is_paired else 16) == 0:
+              wq, wsc = repack_nvfp4_to_soa(attr.packed, E_, O_, I_, paired=is_paired)
+              Tensor.realize(wq, wsc)
+              attr._nvfp4_q, attr._nvfp4_sc, attr._nvfp4_paired = wq, wsc, is_paired
+              attr.weight = Tensor.zeros(1, dtype=attr.weight.dtype, device=device).expand(E_, O_, I_)
+              attr.packed = None
+              repacked_any = True
+        elif isinstance(attr, Linear):
+          if use_rel: attr._pos_buf = self._pos_buf
+          if attr.fp8_weight is None and attr.ggml_type is None and attr.in_features % 8 == 0:
+            if raw_native_weight(attr.weight) is None and attr.weight.dtype in (dtypes.bfloat16, dtypes.float16):
+              attr.weight = attr.weight.contiguous()
+              to_realize.append(attr.weight)
+      if repacked_any:
+        gc.collect()
+        Device[device].allocator.free_cache()
+      if isinstance(blk.attn_norm, nn.RMSNorm):
+        blk._attn_norm_w_f32 = blk.attn_norm.weight.float().contiguous()
+        to_realize.append(blk._attn_norm_w_f32)
+      if hasattr(blk, 'attn_q_inp_norm') and isinstance(blk.attn_q_inp_norm, nn.RMSNorm):
+        blk._qkv_inp_norm_w_f32 = Tensor.stack(
+          blk.attn_q_inp_norm.weight.float(), blk.attn_k_inp_norm.weight.float(), blk.attn_v_inp_norm.weight.float(), dim=0).contiguous()
+        to_realize.append(blk._qkv_inp_norm_w_f32)
+      if isinstance(blk.ffn_norm, nn.RMSNorm):
+        blk._ffn_norm_w_f32 = blk.ffn_norm.weight.float().contiguous()
+        to_realize.append(blk._ffn_norm_w_f32)
+      if hasattr(blk, 'attn_res_score'): prep_res(blk.attn_res_score)
+      if hasattr(blk, 'ffn_res_score'): prep_res(blk.ffn_res_score)
+      if hasattr(blk, 'loop_ctrl'):
+        lc = blk.loop_ctrl
+        prep_res(lc.msg_query)
+        R = int(lc.down["q"].out_features)
+        D = int(lc.forget["q"].out_features)
+        if R == 64 and D % 8 == 0:
+          def _lc_half(w:Tensor, dt_fb:DType) -> tuple[Tensor, DType]:
+            if (rn := raw_native_weight(w)) is not None: return rn[0].reshape(*w.shape), rn[1]
+            return w.cast(dt_fb), dt_fb
+          dt_fb = lc.down["q"].weight.dtype if lc.down["q"].weight.dtype in (dtypes.bfloat16, dtypes.float16) else dtypes.bfloat16
+          ds = [_lc_half(lc.down[n].weight, dt_fb) for n in ("q", "k", "v", "ffn")]
+          fs = [_lc_half(lc.forget[n].weight, dt_fb) for n in ("q", "k", "v", "ffn")]
+          gs = [_lc_half(lc.gain[n].weight, dt_fb) for n in ("q", "k", "v", "ffn")]
+          dts = {x[1] for x in (*ds, *fs, *gs)}
+          dt = next(iter(dts)) if len(dts) == 1 else dt_fb
+          d_tensors = [x[0].cast(dt).reshape(R, 2 * D) for x in ds]
+          f_tensors = [x[0].cast(dt).reshape(D, R) for x in fs]
+          g_tensors = [x[0].cast(dt).reshape(D, R) for x in gs]
+          lc._down_qkv = Tensor.stack(*d_tensors[:3], dim=0).contiguous()
+          lc._down_ffn = d_tensors[3].unsqueeze(0).contiguous()
+          lc._fg_qkv = Tensor.stack(*(Tensor.stack(f_tensors[i], g_tensors[i], dim=1) for i in range(3)), dim=0).contiguous()
+          lc._fg_ffn = Tensor.stack(f_tensors[3], g_tensors[3], dim=1).unsqueeze(0).contiguous()
+          lc._native_dt, lc._gate_rank = dt, R
+          Tensor.realize(lc._down_qkv, lc._down_ffn, lc._fg_qkv, lc._fg_ffn)
+          for i, n in enumerate(("q", "k", "v")):
+            out_dt = lc.down[n].weight.dtype
+            lc.down[n].weight = lc._down_qkv[i].cast(out_dt)
+            lc.forget[n].weight = lc._fg_qkv[i, :, 0, :].cast(out_dt)
+            lc.gain[n].weight = lc._fg_qkv[i, :, 1, :].cast(out_dt)
+          out_dt = lc.down["ffn"].weight.dtype
+          lc.down["ffn"].weight = lc._down_ffn[0].cast(out_dt)
+          lc.forget["ffn"].weight = lc._fg_ffn[0, :, 0, :].cast(out_dt)
+          lc.gain["ffn"].weight = lc._fg_ffn[0, :, 1, :].cast(out_dt)
+      if use_rel and isinstance(blk, RelAttentionBlock):
+        blk._pos_buf = self._pos_buf
+        blk._q_clip_f32 = blk.attn_q_clip["weight"].float().contiguous()
+        blk._rel_clip_f32 = blk.attn_rel_clip["weight"].float().contiguous()
+        blk._rel_bias_f32 = blk.attn_rel_bias["weight"].float().contiguous()
+        blk._k_conv_w_f32 = blk.attn_k_conv["weight"].float().contiguous()
+        blk._v_conv_w_f32 = blk.attn_v_conv["weight"].float().contiguous()
+        blk._attn_post_conv_w_f32 = blk.attn_post_conv["weight"].float().contiguous()
+        blk._ffn_post_conv_w_f32 = blk.ffn_post_conv["weight"].float().contiguous()
+        to_realize += [blk._q_clip_f32, blk._rel_clip_f32, blk._rel_bias_f32,
+                       blk._k_conv_w_f32, blk._v_conv_w_f32, blk._attn_post_conv_w_f32, blk._ffn_post_conv_w_f32]
+        sink_fp8: tuple[Tensor, Tensor]|None = None
+        if fold_sink and (s_raw := raw_native_weight(blk.attn_sink_proj.weight)) is not None and blk.attn_sink_proj.in_features % 16 == 0:
+          sink_fp8 = quantize_bf16_to_fp8_rowwise(s_raw[0], s_raw[1], blk.attn_sink_proj.out_features, blk.attn_sink_proj.in_features)
+          Tensor.realize(*sink_fp8)
+        # Fuse SWA/Full q+k+v+gate+rel(+sink) (8576/8600x2304) FP8 weights into one GEMV/TC GEMM
+        if all(getattr(m, 'fp8_weight', None) is not None for m in (blk.attn_q, blk.attn_k, blk.attn_v, blk.attn_gate, blk.attn_rel)):
+          mods = (blk.attn_q, blk.attn_k, blk.attn_v, blk.attn_gate, blk.attn_rel)
+          ws = [m.fp8_weight for m in mods]
+          scs = [m.fp8_scale for m in mods]
+          if sink_fp8 is not None:
+            ws.append(sink_fp8[0]); scs.append(sink_fp8[1]); blk._sink_folded = True
+          blk._qkvgr_fp8 = Tensor.cat(*ws, dim=0).contiguous()
+          blk._qkvgr_scale = Tensor.cat(*scs, dim=0).contiguous()
+          Tensor.realize(blk._qkvgr_fp8, blk._qkvgr_scale)
+          off = 0
+          for m in (*mods, *((blk.attn_sink_proj,) if sink_fp8 is not None else ())):
+            n = m.out_features
+            m.fp8_weight = m.fp8_scale = None
+            m.weight = (blk._qkvgr_fp8[off:off+n].bitcast(dtypes.fp8e4m3).cast(dtypes.float16) * blk._qkvgr_scale[off:off+n].unsqueeze(-1).cast(dtypes.float16))
+            off += n
+        elif blk.config.sliding_window == 0 and all(getattr(m, 'fp8_weight', None) is not None for m in (blk.attn_q, blk.attn_gate, blk.attn_rel)):
+          mods = (blk.attn_q, blk.attn_gate, blk.attn_rel)
+          ws = [m.fp8_weight for m in mods]
+          scs = [m.fp8_scale for m in mods]
+          if sink_fp8 is not None:
+            ws.append(sink_fp8[0]); scs.append(sink_fp8[1]); blk._sink_folded = True
+          blk._qgr_fp8 = Tensor.cat(*ws, dim=0).contiguous()
+          blk._qgr_scale = Tensor.cat(*scs, dim=0).contiguous()
+          Tensor.realize(blk._qgr_fp8, blk._qgr_scale)
+          off = 0
+          for m in (*mods, *((blk.attn_sink_proj,) if sink_fp8 is not None else ())):
+            n = m.out_features
+            m.fp8_weight = m.fp8_scale = None
+            m.weight = (blk._qgr_fp8[off:off+n].bitcast(dtypes.fp8e4m3).cast(dtypes.float16) * blk._qgr_scale[off:off+n].unsqueeze(-1).cast(dtypes.float16))
+            off += n
+    if to_realize: Tensor.realize(*to_realize)
+    gc.collect()
+    Device[device].allocator.free_cache()
+
+  def quantize_cuda_fp8_weights(self, device:str):
+    do_dense, do_moe, do_head = getenv("CUDA_FP8_DENSE", 1), getenv("CUDA_FP8_MOE", 1), getenv("CUDA_FP8_HEAD", 1)
+    def quant_linear(m:Linear):
+      if m.groups != 1 or m.in_features % 16 != 0 or m.out_features * m.in_features < 384 * 2304: return
+      if (raw := raw_native_weight(m.weight)) is None: return
+      w_fp8, sc = quantize_bf16_to_fp8_rowwise(raw[0], raw[1], m.out_features, m.in_features)
+      Tensor.realize(w_fp8, sc)
+      m.fp8_weight, m.fp8_scale = w_fp8, sc
+      m.weight = (w_fp8.bitcast(dtypes.fp8e4m3).cast(dtypes.float16) * sc.unsqueeze(-1).cast(dtypes.float16))
+    def quant_moe(m:ExpertWeights):
+      if not m._quant_checked: m.set_quantized()
+      if m.ggml_type is not None or m.in_features % 16 != 0: return
+      if (raw := raw_native_weight(m.weight)) is None: return
+      E, O, I = (int(d) for d in m.weight.shape)
+      w_fp8, sc = quantize_bf16_to_fp8_rowwise(raw[0], raw[1], E * O, I)
+      w_fp8, sc = w_fp8.reshape(E, O, I), sc.reshape(E, O)
+      Tensor.realize(w_fp8, sc)
+      m.fp8_weight, m.fp8_scale = w_fp8, sc
+      m.weight = (w_fp8.bitcast(dtypes.fp8e4m3).cast(dtypes.float16) * sc.unsqueeze(-1).cast(dtypes.float16))
+    for blk in self.blk:
+      for attr in vars(blk).values():
+        if do_dense and isinstance(attr, Linear): quant_linear(attr)
+        elif do_moe and isinstance(attr, ExpertWeights): quant_moe(attr)
+      gc.collect()
+      Device[device].allocator.free_cache()
+    if do_head and isinstance(self.output, Linear):
+      quant_linear(self.output)
+      gc.collect()
+      Device[device].allocator.free_cache()
 
   @staticmethod
   def from_hf(path:str|pathlib.Path, max_context:int|None=None,
-              realize=bool(getenv("REALIZE", 0)), shard:int=1) -> tuple[Transformer, dict]:
+              realize=bool(getenv("REALIZE", 0)), shard:int=1, max_batch:int=1) -> tuple[Transformer, dict]:
     path = pathlib.Path(path)
     cfg = json.loads((path/'config.json').read_text())
     assert cfg['architectures'][0] == 'GlmMoeDsaForCausalLM', "from_hf only supports glm-dsa checkpoints"
@@ -1470,7 +2760,7 @@ class Transformer:
       indexer=IndexerConfig(cfg['index_n_heads'], cfg['index_head_dim'], cfg['index_topk'], rope_dim=cfg['qk_rope_head_dim'],
                             rope_interleave=cfg['indexer_rope_interleave']),
       indexer_shared=tuple(t != 'full' for t in cfg['indexer_types']), rope_interleave=cfg['rope_interleave'])
-    model = Transformer(config)
+    model = Transformer(config, max_batch=max_batch)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
     for i, block in enumerate(model.blk):
       assert isinstance(block, MLATransformerBlock)
@@ -1509,7 +2799,9 @@ class Transformer:
     prefix_len = sum(1 for _ in itertools.takewhile(lambda ab: ab[0] == ab[1], zip(tokens[:-1], self._cached_tokens)))
     return min(block._reusable_prefix_len(prefix_len, len(self._cached_tokens)) for block in self.blk)
 
-  def generate(self, tokens:list[int], chunk_size:int=32, temperature:float=0.0):
+  def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0):
+    if chunk_size is None:
+      chunk_size = getenv("CUDA_PREFILL_CHUNK", 1024) if (self._pos_buf is not None and self.config.num_experts >= 64) else 32
     if self.has_recurrent_block and not amd_custom_kernels_supported(self.token_embd.weight.device): chunk_size = 1
     v_start_pos = UOp.variable("start_pos", 0, self.max_context-1)
     v_toks = UOp.variable("toks", 1, chunk_size)
@@ -1524,10 +2816,11 @@ class Transformer:
       n_toks = min(chunk_size, len(tokens) - start_pos)
       for i in self.config.ple.layers if self.config.ple else (): self.blk[i].ple.write_rows(tokens, start_pos, n_toks, chunk_size)
       sp, nt = v_start_pos.bind(start_pos), v_toks.bind(n_toks)
-      out = self(t[:, sp:sp+nt] if start_pos < prompt_len or out is None else out, (sp,), temp).realize()
+      out = self(t[:, sp:sp+nt] if start_pos < prompt_len or out is None else out, (sp,), temp)
+      if not hasattr(out, "_host_toks"): out = out.realize()
       start_pos += n_toks
       # chunked prefill: keep processing until all prompt tokens are consumed
       if start_pos < len(tokens): continue
-      tokens.append(int(out.item()))
+      tokens.append(out._host_toks[0] if hasattr(out, "_host_toks") else int(out.item()))
       self._cached_tokens = tokens[:-1]
       yield tokens[-1]

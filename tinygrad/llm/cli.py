@@ -51,7 +51,7 @@ class FallbackTemplate:
     if self.tok.preset == 'glm4': return ""
     if self.tok.preset == 'tekken': return "[/INST]"
     return self.tok.decode([self.tok.eos_id])
-  def render(self, messages:list[dict], tools=None, add_generation_prompt:bool=True, preserve_thinking:bool=False) -> str:
+  def render(self, messages:list[dict], tools=None, add_generation_prompt:bool=True, preserve_thinking:bool=False, **kwargs) -> str:
     out = self.tok.decode([self.tok.bos_id] if self.tok.add_bos and self.tok.bos_id is not None else [])
     out += "<sop>" if self.tok.preset == 'glm4' else ""
     for msg in messages:
@@ -79,6 +79,13 @@ def main():
                       metavar="[PREFILL,]DECODE", help="Benchmark tok/s (PREFILL prompt tokens then DECODE new tokens, default 0,20)")
   parser.add_argument("--no_chat_template", action="store_true", help="Don't use the model's chat template, always use the fallback template")
   parser.add_argument("--shard", type=int, default=1, help="Tensor parallel device count")
+  parser.add_argument("--max_batch", type=int, default=1, help="Max concurrent decode slots for serving")
+  parser.add_argument("--model_alias", type=str, default=None, help="Advertised model id for /v1/models")
+  parser.add_argument("--default_temperature", type=float, default=None, help="Default sampling temperature when omitted by client")
+  parser.add_argument("--prefix_cache_gb", type=float, default=None, help="Max GPU memory in GiB for global prefix checkpoint pool (0 to disable)")
+  parser.add_argument("--kv_cache", type=str, choices=("fp16", "fp8"), default="fp16", help="Full-KV cache precision on CUDA (fp16 or fp8)")
+  parser.add_argument("--dflash2", type=str, default=None, help="Path to Inkling-2-Mini DFlash 2 drafter HF directory")
+  parser.add_argument("--host", type=str, default="", help="Bind host for --serve (e.g. 127.0.0.1)")
   args = parser.parse_args()
   if args.benchmark: args.max_context = max(args.max_context, round_up(sum(args.benchmark)+1, 1024))
 
@@ -86,8 +93,9 @@ def main():
   st = time.perf_counter()
   with Context(DEBUG=max(DEBUG.value, 1 if args.serve else 0)):
     path = fetch(models.get(args.model, args.model))
-    model, kv = (Transformer.from_hf if path.is_dir() else Transformer.from_gguf)(path, args.max_context, shard=args.shard)
-  model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
+    if path.is_dir(): model, kv = Transformer.from_hf(path, args.max_context, shard=args.shard)
+    else: model, kv = Transformer.from_gguf(path, args.max_context, shard=args.shard, max_batch=args.max_batch, kv_cache=args.kv_cache)
+  model_name = args.model_alias or kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
   print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "
         f"and {sum(x.numel() for x in nn.state.get_parameters(model)):,} params, "
@@ -113,11 +121,25 @@ def main():
     except ImportError: print("warning: jinja2 is not installed, the model's chat template is disabled")
 
   # warmup the JIT
-  if args.warmup or args.serve:
-    with Context(DEBUG=max(DEBUG.value, 1)): model.warmup()
+  if args.warmup or args.serve or args.dflash2:
+    with Context(DEBUG=max(DEBUG.value, 1)):
+      if (args.max_batch > 1 or args.dflash2) and getattr(model, "_pos_buf", None) is not None: model.warmup_batched()
+      else: model.warmup()
+
+  drafter = None
+  if args.dflash2:
+    from tinygrad.llm.dflash2 import DFlash2Drafter
+    with Context(DEBUG=max(DEBUG.value, 1)):
+      model.enable_speculative()
+      drafter = DFlash2Drafter(model, args.dflash2)
+      drafter.warmup_dflash2()
+      print(f"loaded DFlash 2 drafter from \"{args.dflash2}\" (adaptive_b1={drafter.adaptive_b1})")
 
   # start server
-  if args.serve: LLMServer(('', args.serve), model, model_name, tok, template).serve_forever()
+  if args.serve: LLMServer((args.host, args.serve), model, model_name, tok, template,
+                           default_temperature=args.default_temperature,
+                           prefix_cache_gb=args.prefix_cache_gb,
+                           drafter=drafter).serve_forever()
 
   # do benchmark
   if args.benchmark is not None:

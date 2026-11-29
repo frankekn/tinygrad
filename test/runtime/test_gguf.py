@@ -122,6 +122,22 @@ class TestGGUF(unittest.TestCase):
     # TODO: replace 41 with GGMLQuantizationType.Q1_0.value on next gguf-py release
     np.testing.assert_equal(ggml_data_to_tensor(Tensor(block), 128, 41).numpy().flatten(), expected)
 
+  def test_dequantization_q2_0(self):
+    # Q2_0: 2 bytes fp16 scale + 16 bytes (64 2-bit values: 00=-1, 01=0, 10=+1, 11=+2)
+    rng = np.random.default_rng(42)
+    scales = np.array([0.0, 1.0, -0.5, 2.25], dtype=np.float16)
+    raw = bytearray()
+    expected = []
+    for s in scales:
+      qs = rng.integers(0, 256, size=16, dtype=np.uint8)
+      raw += s.tobytes() + qs.tobytes()
+      d = np.float32(s)
+      for j in range(64):
+        expected.append((((int(qs[j // 4]) >> ((j % 4) * 2)) & 0x03) - 1) * d)
+    block = np.frombuffer(bytes(raw), dtype=np.uint8).copy()
+    # TODO: replace 42 with GGMLQuantizationType.Q2_0.value on next gguf-py release
+    np.testing.assert_equal(ggml_data_to_tensor(Tensor(block), len(scales) * 64, 42).numpy().flatten(), np.array(expected, dtype=np.float32))
+
   @staticmethod
   def _build_gguf(tensors, kvs):
     # [header] [kv_data] [tensor_infos] [padding] [tensor_data_blob]
