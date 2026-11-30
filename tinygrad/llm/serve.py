@@ -526,6 +526,20 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self._m_prefix_cache_hits = 0
     self._m_prefix_cache_live_hits = 0
     self._m_prefix_cache_misses = 0
+    self._m_sched_active_slot_s = [0.0] * 5
+    self._m_sched_prefill_stall_slot_s = 0.0
+    self._m_sched_prefill_block_wall_s = 0.0
+    self._m_sched_prefill_uncontested_wall_s = 0.0
+    self._m_sched_prefill_restore_s = 0.0
+    self._m_sched_prefill_save_s = 0.0
+    self._m_sched_prefill_small_s = 0.0
+    self._m_sched_prefill_small_calls = 0
+    self._m_sched_prefill_large_s = 0.0
+    self._m_sched_prefill_large_calls = 0
+    self._m_sched_dec_wall_s = [0.0] * 5
+    self._m_sched_dec_steps = [0] * 5
+    self._m_sched_dec_accepted = [0] * 5
+    self._m_sched_idle_gap_slot_s = 0.0
     super().__init__(server_address, Handler)
 
   def render_metrics(self) -> str:
@@ -536,6 +550,14 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       sa, ss = self._m_spec_accepted, self._m_spec_steps
       pcs, pcb, pch, pclh, pcm = (self._m_prefix_cache_states, self._m_prefix_cache_bytes,
                                   self._m_prefix_cache_hits, self._m_prefix_cache_live_hits, self._m_prefix_cache_misses)
+      s_act = list(self._m_sched_active_slot_s)
+      s_pf_stall, s_pf_blk, s_pf_unc = (self._m_sched_prefill_stall_slot_s, self._m_sched_prefill_block_wall_s,
+                                        self._m_sched_prefill_uncontested_wall_s)
+      s_pf_rest, s_pf_save = self._m_sched_prefill_restore_s, self._m_sched_prefill_save_s
+      s_pf_sm_s, s_pf_sm_c = self._m_sched_prefill_small_s, self._m_sched_prefill_small_calls
+      s_pf_lg_s, s_pf_lg_c = self._m_sched_prefill_large_s, self._m_sched_prefill_large_calls
+      s_dec_w, s_dec_st, s_dec_ac = list(self._m_sched_dec_wall_s), list(self._m_sched_dec_steps), list(self._m_sched_dec_accepted)
+      s_idle_gap = self._m_sched_idle_gap_slot_s
     wt = self.waiting.qsize()
     lines = [
       f"tinygrad:prompt_tokens_total {pt}",
@@ -556,6 +578,33 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       f"tinygrad:prefix_cache_hits_total {pch}",
       f"tinygrad:prefix_cache_live_hits_total {pclh}",
       f"tinygrad:prefix_cache_misses_total {pcm}",
+      f"tinygrad:sched_active_slot_seconds_0 {s_act[0]:.6f}",
+      f"tinygrad:sched_active_slot_seconds_1 {s_act[1]:.6f}",
+      f"tinygrad:sched_active_slot_seconds_2 {s_act[2]:.6f}",
+      f"tinygrad:sched_active_slot_seconds_3 {s_act[3]:.6f}",
+      f"tinygrad:sched_active_slot_seconds_4 {s_act[4]:.6f}",
+      f"tinygrad:sched_prefill_stall_slot_seconds {s_pf_stall:.6f}",
+      f"tinygrad:sched_prefill_block_wall_seconds {s_pf_blk:.6f}",
+      f"tinygrad:sched_prefill_uncontested_wall_seconds {s_pf_unc:.6f}",
+      f"tinygrad:sched_prefill_restore_seconds {s_pf_rest:.6f}",
+      f"tinygrad:sched_prefill_save_seconds {s_pf_save:.6f}",
+      f"tinygrad:sched_prefill_small_seconds {s_pf_sm_s:.6f}",
+      f"tinygrad:sched_prefill_small_calls {s_pf_sm_c}",
+      f"tinygrad:sched_prefill_large_seconds {s_pf_lg_s:.6f}",
+      f"tinygrad:sched_prefill_large_calls {s_pf_lg_c}",
+      f"tinygrad:sched_dec_wall_seconds_1 {s_dec_w[1]:.6f}",
+      f"tinygrad:sched_dec_wall_seconds_2 {s_dec_w[2]:.6f}",
+      f"tinygrad:sched_dec_wall_seconds_3 {s_dec_w[3]:.6f}",
+      f"tinygrad:sched_dec_wall_seconds_4 {s_dec_w[4]:.6f}",
+      f"tinygrad:sched_dec_steps_1 {s_dec_st[1]}",
+      f"tinygrad:sched_dec_steps_2 {s_dec_st[2]}",
+      f"tinygrad:sched_dec_steps_3 {s_dec_st[3]}",
+      f"tinygrad:sched_dec_steps_4 {s_dec_st[4]}",
+      f"tinygrad:sched_dec_accepted_1 {s_dec_ac[1]}",
+      f"tinygrad:sched_dec_accepted_2 {s_dec_ac[2]}",
+      f"tinygrad:sched_dec_accepted_3 {s_dec_ac[3]}",
+      f"tinygrad:sched_dec_accepted_4 {s_dec_ac[4]}",
+      f"tinygrad:sched_idle_gap_slot_seconds {s_idle_gap:.6f}",
       f"llamacpp:prompt_tokens_total {pt}",
       f"llamacpp:prompt_tokens_cached_total {ct}",
       f"llamacpp:prompt_seconds_total {ps:.6f}",
@@ -666,6 +715,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         L = len(req.ids)
         uncached = L - reusable
         s.req_t0 = time.perf_counter()
+        t_admit0 = s.req_t0
+        restore_dt = 0.0
+        save_dt = 0.0
         seed_seq += 1
         s.seed = (seed_seq * 0x9E3779B97F4A7C15) & 0xffffffffffffffff
         cuts: list[int] = []
@@ -676,7 +728,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           if pool is not None:
             if restore_cp is not None:
               skip_full = min(_lcp(s.cached_tokens, restore_cp.tokens), len(restore_cp.tokens))
+              t_r0 = time.perf_counter()
               pool.restore(s.slot_id, restore_cp, skip_full_toks=skip_full)
+              restore_dt += time.perf_counter() - t_r0
               mode_str = f"pool@{reusable}"
             elif reusable > 0:
               mode_str = "live"
@@ -690,8 +744,11 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             if self.drafter is not None:
               on_taps = self.drafter.make_prefill_on_taps(s.slot_id, req.ids, cut_points=cuts)
             cur_parent: list[Checkpoint|None] = [restore_cp]
+            cut_save_dt: list[float] = [0.0]
             def _on_cut(cut_pos:int) -> None:
+              t_sv0 = time.perf_counter()
               saved = pool.save(s.slot_id, req.ids[:cut_pos], parent_cp=cur_parent[0])
+              cut_save_dt[0] += time.perf_counter() - t_sv0
               if saved is not None: cur_parent[0] = saved
               if (self.drafter is not None and getattr(self.drafter, "end_of_prompt_ring_lag", 0) == 1
                   and cut_pos < L and self.drafter.ring_end[s.slot_id] == cut_pos - 1):
@@ -700,6 +757,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             first_tok = self.model.prefill_slot(req.ids, reusable, s.slot_id, temperature=req.temperature,
                                                 cut_points=cuts, on_cut=_on_cut, on_taps=on_taps, seed=s.seed)
             pf_dt = time.perf_counter() - t_pf0
+            save_dt += cut_save_dt[0]
             s.cached_tokens = list(req.ids)
             s.pos = L
             if not self.tok.is_end(first_tok):
@@ -707,11 +765,15 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
               first_emitted = True
             save_end = (L <= 16384 or bool(pending) or restore_cp is not None)
             if save_end and (restore_cp is not None or reusable == 0 or uncached >= 128):
+              t_sv0 = time.perf_counter()
               pool.save(s.slot_id, req.ids, parent_cp=cur_parent[0])
+              save_dt += time.perf_counter() - t_sv0
             pool.record_prompt(req.ids)
           else:
             if need_snap_restore and s.snap is not None:
+              t_r0 = time.perf_counter()
               self.model.restore_slot(s.slot_id, s.snap)
+              restore_dt += time.perf_counter() - t_r0
               mode_str = "snap"
             elif reusable > 0:
               mode_str = "live"
@@ -732,7 +794,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
               req.out.put(first_tok)
               first_emitted = True
             if s.snap is not None:
+              t_sv0 = time.perf_counter()
               self.model.snapshot_slot(s.slot_id, s.snap)
+              save_dt += time.perf_counter() - t_sv0
               s.snap_tokens = list(req.ids)
         except Exception as e:
           traceback.print_exc()
@@ -741,6 +805,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           req.error = e
           req.out.put(None)
           continue
+        admit_dt = time.perf_counter() - t_admit0
+        n_act_pre = len(active)
         with self._metrics_lock:
           self._m_prompt_tokens += uncached
           self._m_cached_tokens += reusable
@@ -748,6 +814,20 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           self._m_prefill_calls += 1
           self._m_n_tokens_max = max(self._m_n_tokens_max, L)
           self._m_processing += 1
+          self._m_sched_active_slot_s[min(n_act_pre, 4)] += admit_dt
+          if n_act_pre > 0:
+            self._m_sched_prefill_stall_slot_s += admit_dt * n_act_pre
+            self._m_sched_prefill_block_wall_s += admit_dt
+          else:
+            self._m_sched_prefill_uncontested_wall_s += admit_dt
+          self._m_sched_prefill_restore_s += restore_dt
+          self._m_sched_prefill_save_s += save_dt
+          if uncached <= 256:
+            self._m_sched_prefill_small_s += pf_dt
+            self._m_sched_prefill_small_calls += 1
+          else:
+            self._m_sched_prefill_large_s += pf_dt
+            self._m_sched_prefill_large_calls += 1
           if pool is not None:
             self._m_prefix_cache_states, self._m_prefix_cache_bytes = pool.stats()
           if restore_cp is not None or need_snap_restore: self._m_prefix_cache_hits += 1
@@ -797,6 +877,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           rem_tok = max(1, s.req.max_tokens - s.n_gen) if s.req.max_tokens is not None else rem_ctx
           max_emits.append(min(rem_ctx, rem_tok))
         try:
+          t_dec0 = time.perf_counter()
           emitted_list, _, _, n_keeps, _ = self.drafter.speculative_step_slots(
             [s.slot_id for s in active],
             [s.next_tok for s in active],
@@ -806,6 +887,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             eos_ids=eos_ids,
             max_emits=max_emits,
           )
+          step_dt = time.perf_counter() - t_dec0
         except Exception as e:
           traceback.print_exc()
           for s in active:
@@ -815,11 +897,19 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             s.cached_tokens, s.snap_tokens, s.pos = [], [], 0
             self.drafter.reset_slot(s.slot_id)
           continue
+        b_idx = min(len(active), 4)
+        tot_nk = sum(n_keeps)
         with self._metrics_lock:
           self._m_decode_steps += 1
           self._m_decode_slot_steps += len(active)
           self._m_spec_steps += len(active)
-          self._m_spec_accepted += sum(n_keeps)
+          self._m_spec_accepted += tot_nk
+          self._m_sched_active_slot_s[b_idx] += step_dt
+          self._m_sched_dec_wall_s[b_idx] += step_dt
+          self._m_sched_dec_steps[b_idx] += 1
+          self._m_sched_dec_accepted[b_idx] += tot_nk
+          if 0 < len(active) < len(slots) and not pending:
+            self._m_sched_idle_gap_slot_s += (len(slots) - len(active)) * step_dt
         for s, em, nk in zip(active, emitted_list, n_keeps):
           assert s.req is not None
           s.cached_tokens.extend([s.next_tok] + em[:-1])
@@ -849,12 +939,14 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         continue
 
       try:
+        t_dec0 = time.perf_counter()
         next_toks = self.model.decode_step_slots(
           [s.slot_id for s in active],
           [s.next_tok for s in active],
           [s.pos for s in active],
           [s.req.temperature for s in active if s.req is not None],
         )
+        step_dt = time.perf_counter() - t_dec0
       except Exception as e:
         traceback.print_exc()
         for s in active:
@@ -863,9 +955,16 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             self._finish_slot(s, reason="stop", finished=False)
           s.cached_tokens, s.snap_tokens, s.pos = [], [], 0
         continue
+      b_idx = min(len(active), 4)
       with self._metrics_lock:
         self._m_decode_steps += 1
         self._m_decode_slot_steps += len(active)
+        self._m_sched_active_slot_s[b_idx] += step_dt
+        self._m_sched_dec_wall_s[b_idx] += step_dt
+        self._m_sched_dec_steps[b_idx] += 1
+        self._m_sched_dec_accepted[b_idx] += len(active)
+        if 0 < len(active) < len(slots) and not pending:
+          self._m_sched_idle_gap_slot_s += (len(slots) - len(active)) * step_dt
       for s, nxt in zip(active, next_toks):
         assert s.req is not None
         s.cached_tokens.append(s.next_tok)
