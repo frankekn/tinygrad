@@ -339,7 +339,7 @@ class ExpertWeights:
             if keep_f16:
               out = raw_out.reshape(B, Tm, slots, O_out)
               return out if isinstance(T, int) else out[:, :T]
-            out = raw_out.reshape(B, Tm, slots, O_out).cast(least_upper_dtype(self.weight.dtype, x.dtype))
+            out = raw_out.reshape(B, Tm, slots, O_out).cast(dtypes.float32 if out_dtype == dtypes.float32 else least_upper_dtype(self.weight.dtype, x.dtype))
             if not isinstance(T, int): out = out[:, :T]
             return out if not hasattr(self, 'bias') else out + self.bias[sel]
           elif self.fp8_weight is not None and self.fp8_scale is not None and I % 16 == 0:
@@ -363,7 +363,7 @@ class ExpertWeights:
             if keep_f16:
               out = raw_out.reshape(B, Tm, slots, O_out)
               return out if isinstance(T, int) else out[:, :T]
-            out = raw_out.reshape(B, Tm, slots, O_out).cast(least_upper_dtype(self.weight.dtype, x.dtype))
+            out = raw_out.reshape(B, Tm, slots, O_out).cast(dtypes.float32 if out_dtype == dtypes.float32 else least_upper_dtype(self.weight.dtype, x.dtype))
             if not isinstance(T, int): out = out[:, :T]
             return out if (fs is not None or not hasattr(self, 'bias')) else out + self.bias[sel]
           elif self.ggml_type is None and I % 8 == 0 and (raw := raw_native_weight(self.weight)) is not None:
@@ -867,7 +867,7 @@ class FFNBlock:
         x_down = dn(sel, h, probs=None, out_dtype=dtypes.bfloat16, pre_sorted=pre_sorted, x_nvfp4=act_fp4, rank_order=True)
       else:
         act = gu(sel, h, fused_situ=self.config.situ, out_dtype=act_dt, pre_sorted=pre_sorted)
-        x_down = dn(sel, act, probs=fuse_pr, pre_sorted=pre_sorted)
+        x_down = dn(sel, act, probs=fuse_pr, out_dtype=(dtypes.float32 if (fuse_pr is None and B_m > 1) else None), pre_sorted=pre_sorted)
     else:
       gate, up = self.ffn_gate_up_exps(sel, h).chunk(2, -1) if self.config.expert_gate_up else (self.ffn_gate_exps(sel, h), self.ffn_up_exps(sel, h))
       x_down = self.ffn_down_exps(sel, gated_activation(gate, up, self.config).contiguous())
