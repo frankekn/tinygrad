@@ -194,6 +194,7 @@ class SlotState:
     self.slot_id = slot_id
     self.snap = snap
     self.req: Request|None = None
+    self.prefilling: bool = False
     self.pos: int = 0
     self.next_tok: int = 0
     self.n_gen: int = 0
@@ -203,6 +204,30 @@ class SlotState:
     self.snap_tokens: list[int] = []
     self.last_used: float = 0.0
     self.seed: int = 0
+
+class _PrefillJob:
+  def __init__(self, slot:SlotState, req:Request, reusable:int, restore_cp:typing.Any, need_snap_restore:bool,
+               cuts:list[int], on_cut:typing.Callable[[int], None]|None, on_taps:typing.Any,
+               cur_parent:list[typing.Any], cut_save_dt:list[float], mode_str:str, t_admit0:float, restore_dt:float):
+    self.slot = slot
+    self.req = req
+    self.reusable = reusable
+    self.restore_cp = restore_cp
+    self.need_snap_restore = need_snap_restore
+    self.cuts = cuts
+    self.on_cut = on_cut
+    self.on_taps = on_taps
+    self.cur_parent = cur_parent
+    self.cut_save_dt = cut_save_dt
+    self.mode_str = mode_str
+    self.t_admit0 = t_admit0
+    self.restore_dt = restore_dt
+    self.sp: int = reusable
+    self.pf_dt: float = 0.0
+    self.stall_slot_s: float = 0.0
+    self.block_wall_s: float = 0.0
+    self.uncontested_wall_s: float = 0.0
+    self.active_slot_s: list[float] = [0.0] * 5
 
 def _lcp(a:list[int], b:list[int]) -> int:
   n = min(len(a), len(b))
@@ -618,7 +643,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
 
   def _pick_slot_and_cache(self, slots:list[SlotState], pool:PrefixCachePool|None, ids:list[int]) -> tuple[SlotState, int, Checkpoint|None, bool]:
     L = len(ids)
-    idle = [s for s in slots if s.req is None]
+    idle = [s for s in slots if s.req is None and not s.prefilling]
     assert idle
     # 1. Check live idle slots for exact continuation (0 ms restore!)
     best_live: tuple[int, float, SlotState] | None = None
@@ -681,10 +706,24 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     shutdown = False
     seed_seq = 0
     eos_ids = {t for t in (self.tok.eos_id, self.tok.eot_id, self.tok.eom_id) if t is not None}
+    interleave_en = bool(getenv("SERVE_INTERLEAVE_PREFILL", 1))
+    interleave_chunk = max(256, int(getenv("SERVE_INTERLEAVE_CHUNK", 2048)))
+    interleave_dec_steps = max(1, int(getenv("SERVE_INTERLEAVE_DECODE_STEPS", 1)))
+    pf_job: _PrefillJob | None = None
+    pf_dec_budget = 0
+
+    def _abort_pf_job(job:_PrefillJob, err:Exception|None=None) -> None:
+      s_j = job.slot
+      s_j.prefilling = False
+      s_j.cached_tokens, s_j.snap_tokens, s_j.pos = [], [], 0
+      if self.drafter is not None: self.drafter.reset_slot(s_j.slot_id)
+      if err is not None: job.req.error = err
+      job.req.out.put(None)
+
     while not shutdown:
-      active = [s for s in slots if s.req is not None]
+      active = [s for s in slots if s.req is not None and not s.prefilling]
       # 1. Drain waiting queue into pending so concurrent arrivals can share exact LCP cuts on pass 1
-      if not active and not pending:
+      if not active and pf_job is None and not pending:
         req_in = self.waiting.get()
         if req_in is None: shutdown = True
         else: pending.append(req_in)
@@ -694,119 +733,171 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         if req_in is None: shutdown = True
         else: pending.append(req_in)
       if shutdown:
+        if pf_job is not None:
+          _abort_pf_job(pf_job)
+          pf_job = None
         for s in active: self._finish_slot(s, reason="stop", finished=False)
         break
 
-      # Admit pending requests into idle slots
-      while len(active) < len(slots) and pending:
-        req = pending.popleft()
+      # Admit pending requests into idle slots and/or advance chunked prefill job
+      while (pf_job is not None and (not active or pf_dec_budget <= 0)) or (pf_job is None and len(active) < len(slots) and pending):
+        if pf_job is None:
+          req = pending.popleft()
+          if req.disconnected():
+            stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
+            req.out.put(None)
+            continue
+          # Drain any new arrivals that landed while the previous slot prefilled
+          while not shutdown:
+            try: req_in = self.waiting.get_nowait()
+            except queue.Empty: break
+            if req_in is None: shutdown = True
+            else: pending.append(req_in)
+          s, reusable, restore_cp, need_snap_restore = self._pick_slot_and_cache(slots, pool, req.ids)
+          req.cached_tokens = reusable
+          L = len(req.ids)
+          s.req_t0 = time.perf_counter()
+          t_admit0 = s.req_t0
+          restore_dt = 0.0
+          seed_seq += 1
+          s.seed = (seed_seq * 0x9E3779B97F4A7C15) & 0xffffffffffffffff
+          cuts: list[int] = []
+          mode_str = "cold"
+          on_taps = None
+          on_cut_fn: typing.Callable[[int], None] | None = None
+          cur_parent: list[Checkpoint|None] = [restore_cp]
+          cut_save_dt: list[float] = [0.0]
+          s.prefilling = True
+          try:
+            if pool is not None:
+              if restore_cp is not None:
+                skip_full = min(_lcp(s.cached_tokens, restore_cp.tokens), len(restore_cp.tokens))
+                t_r0 = time.perf_counter()
+                pool.restore(s.slot_id, restore_cp, skip_full_toks=skip_full)
+                restore_dt += time.perf_counter() - t_r0
+                mode_str = f"pool@{reusable}"
+              elif reusable > 0:
+                mode_str = "live"
+              if self.drafter is not None:
+                if (reusable > 0 and reusable < L and getattr(self.drafter, "end_of_prompt_ring_lag", 0) == 1
+                    and self.drafter.ring_end[s.slot_id] == reusable - 1):
+                  self.drafter.ingest_pending_last_h(s.slot_id, reusable - 1, req.ids[reusable])
+                if reusable == 0 or self.drafter.ring_end[s.slot_id] != reusable:
+                  self.drafter.reset_slot(s.slot_id)
+              cuts = pool.compute_cut_points(req.ids, reusable, [p.ids for p in pending])
+              if self.drafter is not None:
+                on_taps = self.drafter.make_prefill_on_taps(s.slot_id, req.ids, cut_points=cuts)
+              def _on_cut(cut_pos:int, _s=s, _req=req, _cp=cur_parent, _csdt=cut_save_dt, _L=L) -> None:
+                t_sv0 = time.perf_counter()
+                saved = pool.save(_s.slot_id, _req.ids[:cut_pos], parent_cp=_cp[0])
+                _csdt[0] += time.perf_counter() - t_sv0
+                if saved is not None: _cp[0] = saved
+                if (self.drafter is not None and getattr(self.drafter, "end_of_prompt_ring_lag", 0) == 1
+                    and cut_pos < _L and self.drafter.ring_end[_s.slot_id] == cut_pos - 1):
+                  self.drafter.ingest_pending_last_h(_s.slot_id, cut_pos - 1, _req.ids[cut_pos])
+              on_cut_fn = _on_cut
+            else:
+              if need_snap_restore and s.snap is not None:
+                t_r0 = time.perf_counter()
+                self.model.restore_slot(s.slot_id, s.snap)
+                restore_dt += time.perf_counter() - t_r0
+                mode_str = "snap"
+              elif reusable > 0:
+                mode_str = "live"
+              if self.drafter is not None:
+                if (not need_snap_restore and reusable > 0 and reusable < L and getattr(self.drafter, "end_of_prompt_ring_lag", 0) == 1
+                    and self.drafter.ring_end[s.slot_id] == reusable - 1):
+                  self.drafter.ingest_pending_last_h(s.slot_id, reusable - 1, req.ids[reusable])
+                if need_snap_restore or reusable == 0 or self.drafter.ring_end[s.slot_id] != reusable:
+                  self.drafter.reset_slot(s.slot_id)
+                on_taps = self.drafter.make_prefill_on_taps(s.slot_id, req.ids)
+          except Exception as e:
+            traceback.print_exc()
+            s.prefilling = False
+            s.cached_tokens, s.snap_tokens, s.pos = [], [], 0
+            if self.drafter is not None: self.drafter.reset_slot(s.slot_id)
+            req.error = e
+            req.out.put(None)
+            continue
+          pf_job = _PrefillJob(s, req, reusable, restore_cp, need_snap_restore, cuts, on_cut_fn, on_taps,
+                               cur_parent, cut_save_dt, mode_str, t_admit0, restore_dt)
+          n_act_r = len(active)
+          pf_job.active_slot_s[min(n_act_r, 4)] += restore_dt
+          if n_act_r > 0:
+            pf_job.stall_slot_s += restore_dt * n_act_r
+            pf_job.block_wall_s += restore_dt
+          else:
+            pf_job.uncontested_wall_s += restore_dt
+
+        assert pf_job is not None
+        s, req = pf_job.slot, pf_job.req
         if req.disconnected():
-          stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
-          req.out.put(None)
+          stderr_log(req.log_prefix + f"{colored('cancelled during prefill', 'red')}\n")
+          _abort_pf_job(pf_job)
+          pf_job = None
           continue
-        # Drain any new arrivals that landed while the previous slot prefilled
-        while not shutdown:
-          try: req_in = self.waiting.get_nowait()
-          except queue.Empty: break
-          if req_in is None: shutdown = True
-          else: pending.append(req_in)
-        s, reusable, restore_cp, need_snap_restore = self._pick_slot_and_cache(slots, pool, req.ids)
-        req.cached_tokens = reusable
         L = len(req.ids)
-        uncached = L - reusable
-        s.req_t0 = time.perf_counter()
-        t_admit0 = s.req_t0
-        restore_dt = 0.0
-        save_dt = 0.0
-        seed_seq += 1
-        s.seed = (seed_seq * 0x9E3779B97F4A7C15) & 0xffffffffffffffff
-        cuts: list[int] = []
-        mode_str = "cold"
-        on_taps = None
+        rem_tot = L - pf_job.sp
+        if (not active) or (not interleave_en) or (rem_tot <= interleave_chunk + 64):
+          step_end = L
+        else:
+          step_end = pf_job.sp + interleave_chunk
         first_emitted = False
+        save_dt = 0.0
         try:
+          t_pf0 = time.perf_counter()
+          first_tok = self.model.prefill_slot(req.ids, pf_job.sp, s.slot_id, temperature=req.temperature,
+                                              cut_points=pf_job.cuts if pool is not None else None,
+                                              on_cut=pf_job.on_cut if pool is not None else None,
+                                              on_taps=pf_job.on_taps, seed=s.seed, end_pos=step_end)
+          chunk_dt = time.perf_counter() - t_pf0
+          pf_job.pf_dt += chunk_dt
+          pf_job.sp = step_end
+          n_act_c = len(active)
+          pf_job.active_slot_s[min(n_act_c, 4)] += chunk_dt
+          if n_act_c > 0:
+            pf_job.stall_slot_s += chunk_dt * n_act_c
+            pf_job.block_wall_s += chunk_dt
+          else:
+            pf_job.uncontested_wall_s += chunk_dt
+          if step_end < L:
+            pf_dec_budget = interleave_dec_steps
+            break
+          s.prefilling = False
+          s.cached_tokens = list(req.ids)
+          s.pos = L
+          if not self.tok.is_end(first_tok):
+            req.out.put(first_tok)
+            first_emitted = True
+          reusable = pf_job.reusable
+          uncached = L - reusable
+          save_dt += pf_job.cut_save_dt[0]
+          t_end_sv0 = time.perf_counter()
           if pool is not None:
-            if restore_cp is not None:
-              skip_full = min(_lcp(s.cached_tokens, restore_cp.tokens), len(restore_cp.tokens))
-              t_r0 = time.perf_counter()
-              pool.restore(s.slot_id, restore_cp, skip_full_toks=skip_full)
-              restore_dt += time.perf_counter() - t_r0
-              mode_str = f"pool@{reusable}"
-            elif reusable > 0:
-              mode_str = "live"
-            if self.drafter is not None:
-              if (reusable > 0 and reusable < L and getattr(self.drafter, "end_of_prompt_ring_lag", 0) == 1
-                  and self.drafter.ring_end[s.slot_id] == reusable - 1):
-                self.drafter.ingest_pending_last_h(s.slot_id, reusable - 1, req.ids[reusable])
-              if reusable == 0 or self.drafter.ring_end[s.slot_id] != reusable:
-                self.drafter.reset_slot(s.slot_id)
-            cuts = pool.compute_cut_points(req.ids, reusable, [p.ids for p in pending])
-            if self.drafter is not None:
-              on_taps = self.drafter.make_prefill_on_taps(s.slot_id, req.ids, cut_points=cuts)
-            cur_parent: list[Checkpoint|None] = [restore_cp]
-            cut_save_dt: list[float] = [0.0]
-            def _on_cut(cut_pos:int) -> None:
+            save_end = (L <= 16384 or bool(pending) or pf_job.restore_cp is not None)
+            if save_end and (pf_job.restore_cp is not None or reusable == 0 or uncached >= 128):
               t_sv0 = time.perf_counter()
-              saved = pool.save(s.slot_id, req.ids[:cut_pos], parent_cp=cur_parent[0])
-              cut_save_dt[0] += time.perf_counter() - t_sv0
-              if saved is not None: cur_parent[0] = saved
-              if (self.drafter is not None and getattr(self.drafter, "end_of_prompt_ring_lag", 0) == 1
-                  and cut_pos < L and self.drafter.ring_end[s.slot_id] == cut_pos - 1):
-                self.drafter.ingest_pending_last_h(s.slot_id, cut_pos - 1, req.ids[cut_pos])
-            t_pf0 = time.perf_counter()
-            first_tok = self.model.prefill_slot(req.ids, reusable, s.slot_id, temperature=req.temperature,
-                                                cut_points=cuts, on_cut=_on_cut, on_taps=on_taps, seed=s.seed)
-            pf_dt = time.perf_counter() - t_pf0
-            save_dt += cut_save_dt[0]
-            s.cached_tokens = list(req.ids)
-            s.pos = L
-            if not self.tok.is_end(first_tok):
-              req.out.put(first_tok)
-              first_emitted = True
-            save_end = (L <= 16384 or bool(pending) or restore_cp is not None)
-            if save_end and (restore_cp is not None or reusable == 0 or uncached >= 128):
-              t_sv0 = time.perf_counter()
-              pool.save(s.slot_id, req.ids, parent_cp=cur_parent[0])
+              pool.save(s.slot_id, req.ids, parent_cp=pf_job.cur_parent[0])
               save_dt += time.perf_counter() - t_sv0
             pool.record_prompt(req.ids)
+          elif s.snap is not None:
+            t_sv0 = time.perf_counter()
+            self.model.snapshot_slot(s.slot_id, s.snap)
+            save_dt += time.perf_counter() - t_sv0
+            s.snap_tokens = list(req.ids)
+          end_sv_dt = time.perf_counter() - t_end_sv0
+          pf_job.active_slot_s[min(n_act_c, 4)] += end_sv_dt
+          if n_act_c > 0:
+            pf_job.stall_slot_s += end_sv_dt * n_act_c
+            pf_job.block_wall_s += end_sv_dt
           else:
-            if need_snap_restore and s.snap is not None:
-              t_r0 = time.perf_counter()
-              self.model.restore_slot(s.slot_id, s.snap)
-              restore_dt += time.perf_counter() - t_r0
-              mode_str = "snap"
-            elif reusable > 0:
-              mode_str = "live"
-            if self.drafter is not None:
-              if (not need_snap_restore and reusable > 0 and reusable < L and getattr(self.drafter, "end_of_prompt_ring_lag", 0) == 1
-                  and self.drafter.ring_end[s.slot_id] == reusable - 1):
-                self.drafter.ingest_pending_last_h(s.slot_id, reusable - 1, req.ids[reusable])
-              if need_snap_restore or reusable == 0 or self.drafter.ring_end[s.slot_id] != reusable:
-                self.drafter.reset_slot(s.slot_id)
-              on_taps = self.drafter.make_prefill_on_taps(s.slot_id, req.ids)
-            t_pf0 = time.perf_counter()
-            first_tok = self.model.prefill_slot(req.ids, reusable, s.slot_id, temperature=req.temperature,
-                                                on_taps=on_taps, seed=s.seed)
-            pf_dt = time.perf_counter() - t_pf0
-            s.cached_tokens = list(req.ids)
-            s.pos = L
-            if not self.tok.is_end(first_tok):
-              req.out.put(first_tok)
-              first_emitted = True
-            if s.snap is not None:
-              t_sv0 = time.perf_counter()
-              self.model.snapshot_slot(s.slot_id, s.snap)
-              save_dt += time.perf_counter() - t_sv0
-              s.snap_tokens = list(req.ids)
+            pf_job.uncontested_wall_s += end_sv_dt
         except Exception as e:
           traceback.print_exc()
-          s.cached_tokens, s.snap_tokens, s.pos = [], [], 0
-          if self.drafter is not None: self.drafter.reset_slot(s.slot_id)
-          req.error = e
-          req.out.put(None)
+          _abort_pf_job(pf_job, err=e)
+          pf_job = None
           continue
-        admit_dt = time.perf_counter() - t_admit0
-        n_act_pre = len(active)
+        pf_dt = pf_job.pf_dt
         with self._metrics_lock:
           self._m_prompt_tokens += uncached
           self._m_cached_tokens += reusable
@@ -814,13 +905,11 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           self._m_prefill_calls += 1
           self._m_n_tokens_max = max(self._m_n_tokens_max, L)
           self._m_processing += 1
-          self._m_sched_active_slot_s[min(n_act_pre, 4)] += admit_dt
-          if n_act_pre > 0:
-            self._m_sched_prefill_stall_slot_s += admit_dt * n_act_pre
-            self._m_sched_prefill_block_wall_s += admit_dt
-          else:
-            self._m_sched_prefill_uncontested_wall_s += admit_dt
-          self._m_sched_prefill_restore_s += restore_dt
+          for bi in range(5): self._m_sched_active_slot_s[bi] += pf_job.active_slot_s[bi]
+          self._m_sched_prefill_stall_slot_s += pf_job.stall_slot_s
+          self._m_sched_prefill_block_wall_s += pf_job.block_wall_s
+          self._m_sched_prefill_uncontested_wall_s += pf_job.uncontested_wall_s
+          self._m_sched_prefill_restore_s += pf_job.restore_dt
           self._m_sched_prefill_save_s += save_dt
           if uncached <= 256:
             self._m_sched_prefill_small_s += pf_dt
@@ -830,12 +919,13 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             self._m_sched_prefill_large_calls += 1
           if pool is not None:
             self._m_prefix_cache_states, self._m_prefix_cache_bytes = pool.stats()
-          if restore_cp is not None or need_snap_restore: self._m_prefix_cache_hits += 1
+          if pf_job.restore_cp is not None or pf_job.need_snap_restore: self._m_prefix_cache_hits += 1
           elif reusable > 0: self._m_prefix_cache_live_hits += 1
           else: self._m_prefix_cache_misses += 1
-        cut_info = f" cuts={cuts}" if cuts else ""
+        cut_info = f" cuts={pf_job.cuts}" if pf_job.cuts else ""
         stderr_log(req.log_prefix + f"[slot {s.slot_id}] in:{colored(f'{reusable:5d}', 'green')} +{uncached:5d}  "
-                   f"{colored('--', 'BLACK')}  prefill:{uncached/pf_dt if pf_dt > 0 else 0:5.0f} tok/s ({mode_str}{cut_info})\n")
+                   f"{colored('--', 'BLACK')}  prefill:{uncached/pf_dt if pf_dt > 0 else 0:5.0f} tok/s ({pf_job.mode_str}{cut_info})\n")
+        pf_job = None
         s.req = req
         s.decode_t0 = time.perf_counter()
         if self.tok.is_end(first_tok):
@@ -856,6 +946,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           active.append(s)
 
       if shutdown:
+        if pf_job is not None:
+          _abort_pf_job(pf_job)
+          pf_job = None
         for s in active: self._finish_slot(s, reason="stop", finished=False)
         break
 
@@ -908,8 +1001,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           self._m_sched_dec_wall_s[b_idx] += step_dt
           self._m_sched_dec_steps[b_idx] += 1
           self._m_sched_dec_accepted[b_idx] += tot_nk
-          if 0 < len(active) < len(slots) and not pending:
+          if 0 < len(active) < len(slots) and not pending and pf_job is None:
             self._m_sched_idle_gap_slot_s += (len(slots) - len(active)) * step_dt
+        if pf_dec_budget > 0: pf_dec_budget -= 1
         for s, em, nk in zip(active, emitted_list, n_keeps):
           assert s.req is not None
           s.cached_tokens.extend([s.next_tok] + em[:-1])
@@ -963,8 +1057,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         self._m_sched_dec_wall_s[b_idx] += step_dt
         self._m_sched_dec_steps[b_idx] += 1
         self._m_sched_dec_accepted[b_idx] += len(active)
-        if 0 < len(active) < len(slots) and not pending:
+        if 0 < len(active) < len(slots) and not pending and pf_job is None:
           self._m_sched_idle_gap_slot_s += (len(slots) - len(active)) * step_dt
+      if pf_dec_budget > 0: pf_dec_budget -= 1
       for s, nxt in zip(active, next_toks):
         assert s.req is not None
         s.cached_tokens.append(s.next_tok)

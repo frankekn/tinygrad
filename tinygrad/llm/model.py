@@ -162,11 +162,11 @@ class Linear(nn.Linear):
     if out is None: return None
     return (out if self.bias is None else out + _unview_float(self.bias).float()).cast(out_dt).reshape(*x.shape[:-1], self.out_features)
 
-  def __call__(self, x:Tensor, x_stride_mul:int=1, x_slot:int=0) -> Tensor:
-    out = self._forward(x, x_stride_mul=x_stride_mul, x_slot=x_slot)
+  def __call__(self, x:Tensor, x_stride_mul:int=1, x_slot:int=0, out_dtype:DType|None=None) -> Tensor:
+    out = self._forward(x, x_stride_mul=x_stride_mul, x_slot=x_slot, out_dtype=out_dtype)
     return out if self.scale is None else out * self.scale
 
-  def _forward(self, x:Tensor, x_stride_mul:int=1, x_slot:int=0) -> Tensor:
+  def _forward(self, x:Tensor, x_stride_mul:int=1, x_slot:int=0, out_dtype:DType|None=None) -> Tensor:
     if self.weight_scale_inv is not None:
       out = fp8_matmul(x, self.weight, self.weight_scale_inv, self.weight_block_size)
       return out + self.bias if self.bias is not None else out
@@ -198,7 +198,8 @@ class Linear(nn.Linear):
         in_dt = dtypes.half if xp.dtype == dtypes.half else dtypes.float32
         x_in = _as_contig(xp, in_dt).reshape(tokens * x_stride_mul, self.in_features)
         if x_stride_mul == 1 and self.fp8_weight is not None and self.fp8_scale is not None and self.in_features % 32 == 0:
-          out = cuda_dense_fp8_gemm_tc(self.fp8_weight, self.fp8_scale, x_in, tokens, self.out_features, self.in_features, pos_buf=use_pb)
+          out = cuda_dense_fp8_gemm_tc(self.fp8_weight, self.fp8_scale, x_in, tokens, self.out_features, self.in_features,
+                                       pos_buf=use_pb, out_dtype=out_dtype or dtypes.float32)
         elif self.in_features % 32 == 0 and (raw := raw_native_weight(self.weight)) is not None:
           w_buf, native_dt = raw
           out = cuda_dense_half_gemm_tc(w_buf, native_dt, x_in, tokens, self.out_features, self.in_features,
@@ -209,6 +210,8 @@ class Linear(nn.Linear):
           orig_batch = x.shape[:-2] if x_stride_mul > 1 else x.shape[:-1]
           out = out.shrink(tuple((0, s) for s in (*orig_batch, self.out_features)))
         if self.bias is not None: out = out + self.bias.float()
+        if out_dtype == dtypes.bfloat16 and out.dtype == dtypes.bfloat16 and self.bias is None and self.scale is None:
+          return out
         out_dt = dtypes.float32 if (x.dtype == dtypes.half and out.dtype == dtypes.float32) else least_upper_dtype(self.weight.dtype, x.dtype)
         return out.cast(out_dt)
     if x_stride_mul > 1: x = x[..., x_slot, :]
@@ -271,7 +274,8 @@ class ExpertWeights:
                out_dtype:DType|None=None, probs:Tensor|None=None,
                pre_sorted:tuple[Tensor, Tensor, Tensor, int, int]|None=None,
                nvfp4_out:bool=False, x_nvfp4:tuple[Tensor, Tensor]|None=None,
-               rank_order:bool=False):
+               rank_order:bool=False,
+               mxfp8_out:bool=False, x_mxfp8:tuple[Tensor, Tensor]|None=None):
     if self.weight_scale_inv is not None:
       ret = fp8_matmul(x.unsqueeze(-2), self.weight[sel], self.weight_scale_inv[sel], self.weight_block_size).squeeze(-2)
     else:
@@ -283,14 +287,15 @@ class ExpertWeights:
       if out is None and self.use_custom_quant and self.weight.uop.axis is None and cuda_custom_kernels_supported(self.weight.device):
         T = sel.shape[1]
         sel_p = sel if isinstance(T, int) else sel.pad_to(sel.max_shape, value=0)
-        x_p = x if (x_nvfp4 is not None or isinstance(T, int)) else x.pad_to(x.max_shape)
+        x_quant = x_nvfp4 if x_nvfp4 is not None else x_mxfp8
+        x_p = x if (x_quant is not None or isinstance(T, int)) else x.pad_to(x.max_shape)
         E, O, I = (int(d) for d in self.weight.shape)
         B, Tm, slots = (int(d) for d in sel_p.shape)
-        x_slots = slots if x_nvfp4 is not None else int(x_p.shape[-2])
+        x_slots = slots if x_quant is not None else int(x_p.shape[-2])
         if x_slots in (1, slots):
           M = B * Tm
-          if x_nvfp4 is not None:
-            x_rows, x_share = int(x_nvfp4[0].shape[0]), 1
+          if x_quant is not None:
+            x_rows, x_share = int(x_quant[0].shape[0]), 1
             assert x_rows == M * slots
           else:
             x_rows, x_share = M * x_slots, slots // x_slots
@@ -353,10 +358,12 @@ class ExpertWeights:
                                              fused_situ=fs, slot_mask=is_slot_decode, slot_stride=slot_stride, pre_sorted=pre_sorted)
               used_fused_probs, keep_f16 = False, False
             else:
-              x_flat = _as_contig(x_p, dtypes.half if x_p.dtype == dtypes.half else dtypes.float32).reshape(x_rows, I)
+              x_flat = x_mxfp8[0] if x_mxfp8 is not None else _as_contig(x_p, dtypes.half if x_p.dtype == dtypes.half else dtypes.float32).reshape(x_rows, I)
               raw_out = cuda_moe_fp8_grouped_tc(self.fp8_weight, self.fp8_scale, x_flat, sel_flat, E, O, I, x_share, pos_buf=use_pb, k_per_tok=slots, fused_situ=fs,
-                                                out_dtype=tc_out_dt, probs=probs_flat, slot_mask=is_slot_decode, slot_stride=slot_stride, pre_sorted=pre_sorted)
-              used_fused_probs, keep_f16 = (probs_flat is not None), (tc_out_dt == dtypes.half)
+                                                out_dtype=tc_out_dt, probs=probs_flat, slot_mask=is_slot_decode, slot_stride=slot_stride, pre_sorted=pre_sorted,
+                                                mxfp8_out=mxfp8_out, x_mxfp8=x_mxfp8, rank_order=rank_order)
+              if mxfp8_out and isinstance(raw_out, tuple): return raw_out
+              used_fused_probs, keep_f16 = (probs_flat is not None), (tc_out_dt in (dtypes.half, dtypes.bfloat16))
             if used_fused_probs:
               out = raw_out.reshape(B, Tm, O_out).cast(least_upper_dtype(self.weight.dtype, probs.dtype if probs is not None else dtypes.float32))
               return out if isinstance(T, int) else out[:, :T]
@@ -805,6 +812,7 @@ class FFNBlock:
           if M_max >= 16: return 16 if M_max <= 64 else 64
           return 4 if (M_max <= 8 and e.in_features % 128 == 0 and e.in_features <= 4608) else 8
         if e.fp8_weight is not None and e.fp8_scale is not None and e.in_features % 16 == 0:
+          if M_max >= 512 and e.in_features % 64 == 0 and _supports_hw_fp4(e.weight.device): return 128
           if M_max >= 16 and e.in_features % 64 == 0: return 64
           return 4 if M_max <= 4 else 8
         return None
@@ -862,9 +870,17 @@ class FFNBlock:
                         and not hasattr(gu, 'bias') and not hasattr(dn, 'bias')
                         and gu.in_features % 64 == 0 and dn.in_features % 64 == 0 and (int(gu.weight.shape[1]) // 2) % 64 == 0
                         and _supports_hw_fp4(gu.weight.device))
+      use_fp8_mxfp8_pipe = (gu_tm == 128 and dn_tm == 128 and M_max >= 512
+                            and gu.fp8_weight is not None and dn.fp8_weight is not None
+                            and not hasattr(gu, 'bias') and not hasattr(dn, 'bias')
+                            and gu.in_features % 64 == 0 and dn.in_features % 64 == 0 and (int(gu.weight.shape[1]) // 2) % 64 == 0
+                            and _supports_hw_fp4(gu.weight.device))
       if use_nvfp4_pipe:
         act_fp4 = gu(sel, h, fused_situ=self.config.situ, nvfp4_out=True, pre_sorted=pre_sorted, rank_order=True)
         x_down = dn(sel, h, probs=None, out_dtype=dtypes.bfloat16, pre_sorted=pre_sorted, x_nvfp4=act_fp4, rank_order=True)
+      elif use_fp8_mxfp8_pipe:
+        act_fp8 = gu(sel, h, fused_situ=self.config.situ, mxfp8_out=True, pre_sorted=pre_sorted, rank_order=True)
+        x_down = dn(sel, h, probs=None, out_dtype=dtypes.bfloat16, pre_sorted=pre_sorted, x_mxfp8=act_fp8, rank_order=True)
       else:
         act = gu(sel, h, fused_situ=self.config.situ, out_dtype=act_dt, pre_sorted=pre_sorted)
         x_down = dn(sel, act, probs=fuse_pr, out_dtype=(dtypes.float32 if (fuse_pr is None and B_m > 1) else None), pre_sorted=pre_sorted)
@@ -1127,6 +1143,7 @@ class RelAttentionBlock(TransformerBlock):
       sink_x_stride = 1
       if (qkvgr_w := getattr(self, '_qkvgr_fp8', None)) is not None:
         qkvgr_n = int(qkvgr_w.shape[0])
+        qkvgr_out_dt = dtypes.bfloat16 if (int(B) == 1 and T_pad >= 512 and not sink_folded) else dtypes.float32
         if x.ndim == 4:
           x4_p = x if isinstance(T, int) else x.pad_to((int(B), T_pad, 3, D))
           x4_dt = dtypes.half if (BT >= 64 and x4_p.dtype == dtypes.half) else dtypes.float32
@@ -1134,7 +1151,8 @@ class RelAttentionBlock(TransformerBlock):
           if 1 <= BT <= 4:
             qkvgr = cuda_dense_fp8_qkvgr_gemv(qkvgr_w, self._qkvgr_scale, x4_flat, BT, qkvgr_n, D).reshape(B, T_pad, qkvgr_n)
           else:
-            qkvgr = cuda_dense_fp8_gemm_tc(qkvgr_w, self._qkvgr_scale, x4_flat, BT, qkvgr_n, D, pos_buf=use_pb, qkv_mode=True).reshape(B, T_pad, qkvgr_n)
+            qkvgr = cuda_dense_fp8_gemm_tc(qkvgr_w, self._qkvgr_scale, x4_flat, BT, qkvgr_n, D,
+                                           pos_buf=use_pb, qkv_mode=True, out_dtype=qkvgr_out_dt).reshape(B, T_pad, qkvgr_n)
           if fuse_sink_merge:
             sink_raw, s_s, s_o = None, H, 0
             sink_w, sink_dt, sink_x, sink_x_stride = sink_raw_w[0], sink_raw_w[1], x4_flat, 3
@@ -1150,7 +1168,8 @@ class RelAttentionBlock(TransformerBlock):
           if 1 <= BT <= 4:
             qkvgr = cuda_dense_fp8_gemv(qkvgr_w, self._qkvgr_scale, xq_flat, BT, qkvgr_n, D).reshape(B, T_pad, qkvgr_n)
           else:
-            qkvgr = cuda_dense_fp8_gemm_tc(qkvgr_w, self._qkvgr_scale, xq_flat, BT, qkvgr_n, D, pos_buf=use_pb, qkv_mode=False).reshape(B, T_pad, qkvgr_n)
+            qkvgr = cuda_dense_fp8_gemm_tc(qkvgr_w, self._qkvgr_scale, xq_flat, BT, qkvgr_n, D,
+                                           pos_buf=use_pb, qkv_mode=False, out_dtype=qkvgr_out_dt).reshape(B, T_pad, qkvgr_n)
           if fuse_sink_merge:
             sink_raw, s_s, s_o = None, H, 0
             sink_w, sink_dt, sink_x, sink_x_stride = sink_raw_w[0], sink_raw_w[1], xq_flat, 1
@@ -1204,12 +1223,14 @@ class RelAttentionBlock(TransformerBlock):
       vh = hists[self.attn_v_conv["weight"]] if hists is not None else None
       aph = hists[self.attn_post_conv["weight"]] if hists is not None else None
       kv_sc = getattr(self, 'cache_kv_scale', None)
+      q_prep_out_dt = dtypes.half if (int(B) == 1 and T_pad >= 128) else dtypes.float32
       q_prepped, kv_after = cuda_rel_kv_prep(
         q_in, k_in, v_in, q_clip, k_cw, v_cw,
         self.conv_states[self.attn_k_conv["weight"]], self.conv_states[self.attn_v_conv["weight"]],
         self.cache_kv, pos_buf, int(B), T_pad, H, Hkv, kv_len, window,
         ra.qk_clip, cfg.norm_eps, ra.log_scale_alpha, float(ra.log_scale_floor),
-        q_s, q_o, k_s, k_o, v_s, v_o, k_taps, v_taps, k_hist=kh, v_hist=vh, kv_scale=kv_sc)
+        q_s, q_o, k_s, k_o, v_s, v_o, k_taps, v_taps, k_hist=kh, v_hist=vh, kv_scale=kv_sc,
+        q_out_dtype=q_prep_out_dt)
       flash_out_dt = dtypes.half if (int(B) == 1 and T_pad > 16 and self.attn_output.fp8_weight is not None) else dtypes.float32
       attn_gated = cuda_rel_flash_attn(
         q_prepped, kv_after, r_in, rel_clip, rel_bias, sink_raw, g_in, pos_buf,
@@ -1218,13 +1239,19 @@ class RelAttentionBlock(TransformerBlock):
         r_s, r_o, g_s, g_o, s_stride=s_s, s_off=s_o,
         sink_w=sink_w, sink_dt=sink_dt, sink_x=sink_x, sink_x_stride=sink_x_stride, sink_I=D,
         out_dtype=flash_out_dt, kv_scale=kv_sc)
-      o_proj = self.attn_output(attn_gated)
+      o_proj_out_dt = dtypes.bfloat16 if (int(B) == 1 and T_pad >= 512 and res_blocks is not None
+                                          and self.attn_output.fp8_weight is not None
+                                          and self.attn_output.bias is None and self.attn_output.scale is None) else None
+      o_proj = self.attn_output(attn_gated, out_dtype=o_proj_out_dt)
       if res_blocks is not None:
+        res_out_dt = dtypes.bfloat16 if res_blocks[0].dtype == dtypes.bfloat16 else dtypes.float32
         if res_new_block:
-          out_p = cuda_short_conv_step(self.conv_states[self.attn_post_conv["weight"]], o_proj, ap_cw, pos_buf, conv_hist=aph)
+          out_p = cuda_short_conv_step(self.conv_states[self.attn_post_conv["weight"]], o_proj, ap_cw, pos_buf,
+                                       conv_hist=aph, out_dtype=res_out_dt)
           return (*res_blocks, out_p if isinstance(T, int) else out_p[:, :T])
         rl_p = res_blocks[-1] if isinstance(T, int) else res_blocks[-1].pad_to((int(B), T_pad, D))
-        out_p = cuda_short_conv_step(self.conv_states[self.attn_post_conv["weight"]], o_proj, ap_cw, pos_buf, res_last=rl_p, conv_hist=aph)
+        out_p = cuda_short_conv_step(self.conv_states[self.attn_post_conv["weight"]], o_proj, ap_cw, pos_buf,
+                                     res_last=rl_p, conv_hist=aph, out_dtype=res_out_dt)
         return (*res_blocks[:-1], out_p if isinstance(T, int) else out_p[:, :T])
       if res_xs is not None:
         rxs_p = res_xs if isinstance(T, int) else res_xs.pad_to((int(res_xs.shape[0]), T_pad, int(res_xs.shape[2]), D))
@@ -1265,11 +1292,14 @@ class RelAttentionBlock(TransformerBlock):
       fph = hists[self.ffn_post_conv["weight"]] if hists is not None else None
       if res_blocks is not None:
         rl_p = res_blocks[-1] if isinstance(T, int) else res_blocks[-1].pad_to((int(x.shape[0]), int(x.max_shape[1]), int(res_blocks[-1].shape[-1])))
+        res_out_dt = dtypes.bfloat16 if rl_p.dtype == dtypes.bfloat16 else dtypes.float32
         if xd_p.ndim == 3:
-          out_p = cuda_short_conv_step(self.conv_states[self.ffn_post_conv["weight"]], xd_p, fp_cw, pos_buf, res_last=rl_p, conv_hist=fph)
+          out_p = cuda_short_conv_step(self.conv_states[self.ffn_post_conv["weight"]], xd_p, fp_cw, pos_buf,
+                                       res_last=rl_p, conv_hist=fph, out_dtype=res_out_dt)
         else:
           pr_p = probs if isinstance(T, int) else probs.pad_to(probs.max_shape)
-          out_p = cuda_moe_weighted_sum_conv(xd_p, pr_p, self.conv_states[self.ffn_post_conv["weight"]], fp_cw, pos_buf, res_last=rl_p, conv_hist=fph)
+          out_p = cuda_moe_weighted_sum_conv(xd_p, pr_p, self.conv_states[self.ffn_post_conv["weight"]], fp_cw, pos_buf,
+                                             res_last=rl_p, conv_hist=fph, out_dtype=res_out_dt)
         return (*res_blocks[:-1], out_p if isinstance(T, int) else out_p[:, :T])
       if xd_p.ndim == 3:
         if res_xs is not None:
@@ -1760,7 +1790,9 @@ class Transformer:
         T_e = x.shape[1]
         x_p = x if isinstance(T_e, int) else x.pad_to(x.max_shape)
         en_pb = self._pos_buf if (use_cuda_pad and int(x_p.shape[0]) == 1 and int(x_p.shape[1]) > 1 and not all_logits) else None
-        x = cuda_rmsnorm(x_p, enw, self.config.norm_eps, pos_buf=en_pb)
+        use_pf_bf16_res = (use_cuda_pad and int(x_p.shape[0]) == 1 and T_pad >= 128 and not all_logits and bool(getenv("PREFILL_BF16_RES", 1)))
+        x = cuda_rmsnorm(x_p, enw, self.config.norm_eps, pos_buf=en_pb,
+                         out_dtype=(dtypes.bfloat16 if use_pf_bf16_res else dtypes.float32))
         if not isinstance(T_e, int): x = x[:, :T_e]
       else:
         x = self.token_embd_norm(x)
@@ -2193,24 +2225,26 @@ class Transformer:
 
   def prefill_slot(self, tokens:list[int], start_pos:int, slot_id:int, temperature:float=1.0, chunk_size:int|None=None,
                    cut_points:list[int]|None=None, on_cut:Callable[[int], None]|None=None,
-                   on_taps:Callable[[Tensor, int, int], None]|None=None, seed:int|None=None) -> int:
+                   on_taps:Callable[[Tensor, int, int], None]|None=None, seed:int|None=None,
+                   end_pos:int|None=None) -> int:
     import ctypes
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
-    assert self._pos_buf is not None and 0 <= start_pos < len(tokens)
+    stop_pos = len(tokens) if end_pos is None else min(int(end_pos), len(tokens))
+    assert self._pos_buf is not None and 0 <= start_pos < stop_pos <= len(tokens)
     self._write_seeds([slot_id], [seed] if seed is not None else None)
     cs = chunk_size or getenv("CUDA_PREFILL_CHUNK", 1024)
     cs_small = getenv("CUDA_PREFILL_CHUNK_SMALL", 256)
     cs_tiny = getenv("CUDA_PREFILL_CHUNK_TINY", 64)
-    cuts = sorted(c for c in set(cut_points or ()) if start_pos < c < len(tokens))
+    cuts = sorted(c for c in set(cut_points or ()) if start_pos < c <= stop_pos)
     cut_idx = 0
     tap_start_pos = max(0, len(tokens) - 2048)
     dev = Device[self._pos_buf.device]
     stream = dev.streams[0]
     sp = start_pos
     last_out_buf, last_h_out = None, None
-    while sp < len(tokens):
-      next_stop = cuts[cut_idx] if cut_idx < len(cuts) else len(tokens)
+    while sp < stop_pos:
+      next_stop = cuts[cut_idx] if cut_idx < len(cuts) else stop_pos
       rem = next_stop - sp
       want_taps_rem1 = (on_taps is not None and sp >= tap_start_pos)
       if rem == 1 and not want_taps_rem1 and next_stop == len(tokens):
@@ -2246,9 +2280,13 @@ class Transformer:
           pf_jit(tok_buf, temp_buf, self._pos_buf, out_buf)
         last_out_buf, last_h_out = out_buf, h_out
         sp += nt
-      if sp == next_stop and next_stop < len(tokens):
-        if on_cut is not None: on_cut(sp)
+      if cut_idx < len(cuts) and sp == cuts[cut_idx]:
+        if on_cut is not None and sp < len(tokens): on_cut(sp)
         cut_idx += 1
+    if stop_pos < len(tokens):
+      check(cuda.cuCtxSetCurrent(dev.context))
+      check(cuda.cuStreamSynchronize(stream))
+      return -1
     assert last_out_buf is not None and last_h_out is not None
     check(cuda.cuCtxSetCurrent(dev.context))
     check(cuda.cuMemcpyDtoHAsync_v2(ctypes.addressof(last_h_out), last_out_buf.uop.buffer._buf, 4, stream))
