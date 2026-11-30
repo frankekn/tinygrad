@@ -1776,10 +1776,10 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 """
 
 _MOE_SUM_CONV_PAR_SRC_TMPL = """
-extern "C" __global__ void __launch_bounds__(256) {name}(
+{xd_hdr}extern "C" __global__ void __launch_bounds__(256) {name}(
     float* __restrict__ out,
     const float* __restrict__ state,
-    const float* __restrict__ x_down,
+    const {xd_ct}* __restrict__ x_down,
     const float* __restrict__ probs,
     const float* __restrict__ w,
     const int* __restrict__ pos_buf{res_param}) {{
@@ -1818,7 +1818,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
       unsigned long long bt = xb + idx;
       float v = 0.0f;
       #pragma unroll
-      for (int k = 0; k < K; k++) v = fmaf(x_down[(bt * K + k) * C + c], probs[bt * K + k], v);
+      for (int k = 0; k < K; k++) v = fmaf({xd_load}, probs[bt * K + k], v);
       return v;
     }}
     if (pos == 0) return 0.0f;
@@ -1832,7 +1832,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     unsigned long long bt = xb + t;
     float xv = 0.0f;
     #pragma unroll
-    for (int k = 0; k < K; k++) xv = fmaf(x_down[(bt * K + k) * C + c], probs[bt * K + k], xv);
+    for (int k = 0; k < K; k++) xv = fmaf({xd_load}, probs[bt * K + k], xv);
     float cv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * xv;
     float out_val = (xv + cv) * INV_SQRT;
     {out_store}
@@ -1842,10 +1842,10 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 """
 
 _MOE_SUM_CONV_STATE_UPD_TMPL = """
-extern "C" __global__ void __launch_bounds__(256) {name}(
+{xd_hdr}extern "C" __global__ void __launch_bounds__(256) {name}(
     float* __restrict__ state,
     const float* __restrict__ dep_out,
-    const float* __restrict__ x_down,
+    const {xd_ct}* __restrict__ x_down,
     const float* __restrict__ probs,
     const int* __restrict__ pos_buf{hist_param}) {{
   constexpr int B_SZ = {B};
@@ -1872,7 +1872,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
       unsigned long long bt = xb + idx;
       float v = 0.0f;
       #pragma unroll
-      for (int k = 0; k < K; k++) v = fmaf(x_down[(bt * K + k) * C + c], probs[bt * K + k], v);
+      for (int k = 0; k < K; k++) v = fmaf({xd_load}, probs[bt * K + k], v);
       return v;
     }}
     if (idx == -1) return os2;
@@ -1906,9 +1906,14 @@ def cuda_moe_weighted_sum_conv(x_down:Tensor, probs:Tensor, state:Tensor, weight
   else:
     out_store = "out[bt * C + c] = out_val;"
   g0 = ceildiv(C, 256)
+  xd_bf16 = (x_down.dtype == dtypes.bfloat16) and (T_max > (16 if getenv("FUSE_MOE_SUM_CONV", 1) else 1))
+  xd_hdr = "#include <cuda_bf16.h>\n" if xd_bf16 else ""
+  xd_ct = "__nv_bfloat16" if xd_bf16 else "float"
+  xd_load = "__bfloat162float(x_down[(bt * K + k) * C + c])" if xd_bf16 else "x_down[(bt * K + k) * C + c]"
+  bf16_sfx = "_bf16" if xd_bf16 else ""
   est = Estimates(ops=B * T_max * C * (K * 2 + 10),
-                  mem=B * T_max * (K + (n_in + n_out if has_res else (2 if has_rl else 1))) * C * 4 + B * 6 * C * 4)
-  xd_c = _as_contig(x_down, dtypes.float32)
+                  mem=B * T_max * (K * (2 if xd_bf16 else 4) + (n_in + n_out if has_res else (2 if has_rl else 1)) * 4) * C + B * 6 * C * 4)
+  xd_c = _as_contig(x_down, dtypes.bfloat16) if xd_bf16 else _as_contig(x_down, dtypes.float32)
   pr_c = _as_contig(probs, dtypes.float32)
   out_shape = (B, T_max, n_out, C) if has_res else (B, T_max, C)
   out = Tensor.empty(out_shape, dtype=dtypes.float32, device=dev)
@@ -1920,10 +1925,11 @@ def cuda_moe_weighted_sum_conv(x_down:Tensor, probs:Tensor, state:Tensor, weight
   if T_max > (16 if getenv("FUSE_MOE_SUM_CONV", 1) else 1):
     tile_t = 16
     g1 = ceildiv(T_max, tile_t)
-    name_a = f"cuda_moe_sum_conv_par_{T_max}_{K}_{C}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}"
+    name_a = f"cuda_moe_sum_conv_par_{T_max}_{K}_{C}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}{bf16_sfx}"
     src_a = _MOE_SUM_CONV_PAR_SRC_TMPL.format(
       name=name_a, B=B, T_max=T_max, tile_t=tile_t, K=K, C=C, inv_sqrt=repr(1.0 / math.sqrt(5.0)),
-      res_param=res_param, out_store=out_store, n_in=n_in, n_out=n_out, n_copy=n_copy, new_blk=int(new_block))
+      res_param=res_param, out_store=out_store, n_in=n_in, n_out=n_out, n_copy=n_copy, new_blk=int(new_block),
+      xd_hdr=xd_hdr, xd_ct=xd_ct, xd_load=xd_load)
     lib_a = _compile_cuda(dev, name_a, src_a)
     def fxn_a(*uops:UOp) -> UOp:
       lidx = UOp.special(256, "lidx0")
@@ -1952,9 +1958,10 @@ def cuda_moe_weighted_sum_conv(x_down:Tensor, probs:Tensor, state:Tensor, weight
         "  state[sb + 1 * C] = get_xv(n_tok - 2);\n"
         "  state[sb + 2 * C] = get_xv(n_tok - 1);"
       )
-    name_b = f"cuda_moe_sum_conv_st_{T_max}_{K}_{C}{b_sfx}" + (f"_h{hist_len}" if has_hist else "")
+    name_b = f"cuda_moe_sum_conv_st_{T_max}_{K}_{C}{b_sfx}{bf16_sfx}" + (f"_h{hist_len}" if has_hist else "")
     src_b = _MOE_SUM_CONV_STATE_UPD_TMPL.format(
-      name=name_b, B=B, T_max=T_max, K=K, C=C, hist_param=hist_param, hist_and_state_store=hist_and_state_store)
+      name=name_b, B=B, T_max=T_max, K=K, C=C, hist_param=hist_param, hist_and_state_store=hist_and_state_store,
+      xd_hdr=xd_hdr, xd_ct=xd_ct, xd_load=xd_load)
     lib_b = _compile_cuda(dev, name_b, src_b)
     est_b = Estimates(ops=B * (T_max if has_hist else 3) * C * K * 2, mem=B * (T_max if has_hist else 3) * (K + 2) * C * 4)
     def fxn_b(*uops:UOp) -> UOp:
@@ -12164,6 +12171,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   constexpr int HG = H / 16;
   constexpr int X_SHARE = {x_share};
   constexpr int TILE_M = {tile_m};
+  constexpr int RANK_ORDER = {rank_order};
   constexpr int X_LOAD_THREADS = TILE_M * 2;
   constexpr int N_REPS = (TILE_M == 128) ? 4 : 2;
   constexpr int WN_COLS = N_REPS * 8;
@@ -12316,6 +12324,8 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     int lm1 = lm0 + 8;
     int tok0 = sh_slot[lm0];
     int tok1 = sh_slot[lm1];
+    int out_r0 = RANK_ORDER ? ((tok0 >= 0) ? (start + lm0) : -1) : tok0;
+    int out_r1 = RANK_ORDER ? ((tok1 >= 0) ? (start + lm1) : -1) : tok1;
     #pragma unroll
     for (int bp = 0; bp < N_REPS / 2; bp++) {{
       int n0 = bp * 2, n1 = bp * 2 + 1;
@@ -12324,12 +12334,12 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
       float a1 = situ_fn(dg[mi][n0][1] * esc, du[mi][n0][1] * esc);
       float a2 = situ_fn(dg[mi][n1][0] * esc, du[mi][n1][0] * esc);
       float a3 = situ_fn(dg[mi][n1][1] * esc, du[mi][n1][1] * esc);
-      emit_nvfp4_blk(tok0, blk_idx, a0, a1, a2, a3);
+      emit_nvfp4_blk(out_r0, blk_idx, a0, a1, a2, a3);
       float b0 = situ_fn(dg[mi][n0][2] * esc, du[mi][n0][2] * esc);
       float b1 = situ_fn(dg[mi][n0][3] * esc, du[mi][n0][3] * esc);
       float b2 = situ_fn(dg[mi][n1][2] * esc, du[mi][n1][2] * esc);
       float b3 = situ_fn(dg[mi][n1][3] * esc, du[mi][n1][3] * esc);
-      emit_nvfp4_blk(tok1, blk_idx, b0, b1, b2, b3);
+      emit_nvfp4_blk(out_r1, blk_idx, b0, b1, b2, b3);
     }}
   }}
 }}
@@ -12337,7 +12347,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 
 _MOE_NVFP4_FP4_SOA_PLAIN_BODY = """
 extern "C" __global__ void __launch_bounds__(256) {name}(
-    float* __restrict__ out,
+    {out_ct}* __restrict__ out,
     const uint4* __restrict__ w_q,
     const unsigned int* __restrict__ w_sc,
     const uint4* __restrict__ x_q_u4,
@@ -12354,6 +12364,8 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   constexpr int FUSE_PROBS = {fuse_probs};
   constexpr int K_PER_TOK = {k_per_tok};
   constexpr int TILE_M = {tile_m};
+  constexpr int RANK_ORDER = {rank_order};
+  constexpr int OUT_BF16 = {out_bf16};
   constexpr int X_LOAD_THREADS = TILE_M * 2;
   constexpr int N_REPS = (TILE_M == 128) ? 8 : 4;
   constexpr int WN_COLS = N_REPS * 8;
@@ -12383,7 +12395,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     if (tid < cnt) {{
       int sl = sorted_slots[start + tid];
       sh_slot[tid] = sl;
-      sh_xrow[tid] = (X_SHARE == 1) ? sl : (sl / X_SHARE);
+      sh_xrow[tid] = RANK_ORDER ? (start + tid) : ((X_SHARE == 1) ? sl : (sl / X_SHARE));
       sh_prob[tid] = {prob_load};
     }} else {{
       sh_slot[tid] = -1;
@@ -12477,6 +12489,13 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
           float sc0 = esc * p0;
           if (col < O)     atomicAdd(&out[dst + col],     d[mi][ni][0] * sc0);
           if (col + 1 < O) atomicAdd(&out[dst + col + 1], d[mi][ni][1] * sc0);
+        }} else if constexpr (OUT_BF16 == 1) {{
+          unsigned long long dst = (unsigned long long)tok0 * O;
+          if (col + 1 < O) {{
+            *reinterpret_cast<__nv_bfloat162*>(&out[dst + col]) = __floats2bfloat162_rn(d[mi][ni][0] * esc, d[mi][ni][1] * esc);
+          }} else if (col < O) {{
+            out[dst + col] = __float2bfloat16_rn(d[mi][ni][0] * esc);
+          }}
         }} else {{
           unsigned long long dst = (unsigned long long)tok0 * O;
           if (col < O)     out[dst + col]     = d[mi][ni][0] * esc;
@@ -12489,6 +12508,13 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
           float sc1 = esc * p1;
           if (col < O)     atomicAdd(&out[dst + col],     d[mi][ni][2] * sc1);
           if (col + 1 < O) atomicAdd(&out[dst + col + 1], d[mi][ni][3] * sc1);
+        }} else if constexpr (OUT_BF16 == 1) {{
+          unsigned long long dst = (unsigned long long)tok1 * O;
+          if (col + 1 < O) {{
+            *reinterpret_cast<__nv_bfloat162*>(&out[dst + col]) = __floats2bfloat162_rn(d[mi][ni][2] * esc, d[mi][ni][3] * esc);
+          }} else if (col < O) {{
+            out[dst + col] = __float2bfloat16_rn(d[mi][ni][2] * esc);
+          }}
         }} else {{
           unsigned long long dst = (unsigned long long)tok1 * O;
           if (col < O)     out[dst + col]     = d[mi][ni][2] * esc;
@@ -12506,7 +12532,8 @@ def cuda_moe_nvfp4_grouped_tc_soa(w_q:Tensor, w_sc:Tensor, x:Tensor, sel:Tensor,
                                   out_dtype:DType=dtypes.float32, probs:Tensor|None=None,
                                   slot_mask:bool=False, slot_stride:int=0,
                                   pre_sorted:tuple[Tensor, Tensor, Tensor, int, int]|None=None,
-                                  nvfp4_out:bool=False, x_nvfp4:tuple[Tensor, Tensor]|None=None):
+                                  nvfp4_out:bool=False, x_nvfp4:tuple[Tensor, Tensor]|None=None,
+                                  rank_order:bool=False):
   assert I % 64 == 0 and O % (32 if fused_situ is not None else 16) == 0
   if fused_situ is not None: assert probs is None
   R = int(sel.numel())
@@ -12538,13 +12565,16 @@ def cuda_moe_nvfp4_grouped_tc_soa(w_q:Tensor, w_sc:Tensor, x:Tensor, sel:Tensor,
     else:
       x_q, x_sc = cuda_quant_nvfp4(x, pos_buf=cast_pb, rows_per_tok=max(1, k_per_tok // max(x_share, 1)))
     emit_fp4 = bool(fused_situ is not None and nvfp4_out)
-    name = f"cuda_moe_nvfp4_fp4_soa_{tile_m}_{O}_{I}_{x_share}_{int(has_scale)}_{int(fused_situ is not None)}_{2 if emit_fp4 else out_f16}_{fuse_probs}_{k_per_tok if fuse_probs else 0}"
-    hdr = (_DECODE_E4M3_HELPER if emit_fp4 else "") + _MXFP8_TC_MMA_HELPER + _NVFP4_TC_MMA_HELPER
+    out_bf16 = int(fused_situ is None and probs is None and out_dtype == dtypes.bfloat16)
+    ro_flag = int(rank_order and (emit_fp4 or x_nvfp4 is not None))
+    out_tag = 2 if emit_fp4 else (3 if out_bf16 else out_f16)
+    name = f"cuda_moe_nvfp4_fp4_soa_{tile_m}_{O}_{I}_{x_share}_{int(has_scale)}_{int(fused_situ is not None)}_{out_tag}_{fuse_probs}_{k_per_tok if fuse_probs else 0}" + (f"_ro{ro_flag}" if ro_flag else "")
+    hdr = ("#include <cuda_bf16.h>\n" if out_bf16 else "") + (_DECODE_E4M3_HELPER if emit_fp4 else "") + _MXFP8_TC_MMA_HELPER + _NVFP4_TC_MMA_HELPER
     if emit_fp4:
       assert fused_situ is not None and h_out % 64 == 0
       bg, bu = float(fused_situ[0]), float(fused_situ[1])
       src = hdr + _MOE_NVFP4_FP4_SOA_SITU_NVFP4_BODY.format(
-        name=name, h_out=h_out, I=I, x_share=x_share, tile_m=tile_m,
+        name=name, h_out=h_out, I=I, x_share=x_share, tile_m=tile_m, rank_order=ro_flag,
         scale_param=scale_param, scale_load=scale_load,
         ib_g=repr(1.0 / bg), bg_s=repr(bg), ib_u=repr(1.0 / bu), bu_s=repr(bu))
       g0 = ceildiv(h_out, 64)
@@ -12576,8 +12606,10 @@ def cuda_moe_nvfp4_grouped_tc_soa(w_q:Tensor, w_sc:Tensor, x:Tensor, sel:Tensor,
     else:
       probs_param = ",\n    const float* __restrict__ probs" if fuse_probs else ""
       prob_load = "probs[sl]" if fuse_probs else "1.0f"
+      out_ct = "__nv_bfloat16" if out_bf16 else "float"
       src = hdr + _MOE_NVFP4_FP4_SOA_PLAIN_BODY.format(
         name=name, O=O, I=I, x_share=x_share, fuse_probs=fuse_probs, k_per_tok=k_per_tok, tile_m=tile_m,
+        rank_order=ro_flag, out_bf16=out_bf16, out_ct=out_ct,
         scale_param=scale_param, scale_load=scale_load, probs_param=probs_param, prob_load=prob_load)
       g0 = ceildiv(O, 128)
       if fuse_probs and probs is not None:
@@ -12585,10 +12617,10 @@ def cuda_moe_nvfp4_grouped_tc_soa(w_q:Tensor, w_sc:Tensor, x:Tensor, sel:Tensor,
         out = Tensor.zeros((R // k_per_tok, O), dtype=dtypes.float32, device=dev).contiguous()
         extra.append(_as_contig(probs, dtypes.float32).flatten())
       else:
-        out = Tensor.empty((R, O), dtype=dtypes.float32, device=dev)
+        out = Tensor.empty((R, O), dtype=(dtypes.bfloat16 if out_bf16 else dtypes.float32), device=dev)
     lib = _compile_cuda_fp4(dev, name, src)
     est_u = min(R, E)
-    out_bytes = (R // k_per_tok) * O * 4 if fuse_probs else R * h_out * (2 if out_f16 else 4)
+    out_bytes = (R // k_per_tok) * O * 4 if fuse_probs else R * h_out * (2 if (out_f16 or out_bf16) else 4)
     est = Estimates(ops=R * O * I * 2, mem=est_u * O * (I // 64 * 36) + x_rows * (I // 2 + I // 16) + out_bytes)
 
     def fxn_fp4(*uops:UOp) -> UOp:

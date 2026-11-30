@@ -270,7 +270,8 @@ class ExpertWeights:
   def __call__(self, sel:Tensor, x:Tensor, fused_situ:tuple[float, float]|None=None,
                out_dtype:DType|None=None, probs:Tensor|None=None,
                pre_sorted:tuple[Tensor, Tensor, Tensor, int, int]|None=None,
-               nvfp4_out:bool=False, x_nvfp4:tuple[Tensor, Tensor]|None=None):
+               nvfp4_out:bool=False, x_nvfp4:tuple[Tensor, Tensor]|None=None,
+               rank_order:bool=False):
     if self.weight_scale_inv is not None:
       ret = fp8_matmul(x.unsqueeze(-2), self.weight[sel], self.weight_scale_inv[sel], self.weight_block_size).squeeze(-2)
     else:
@@ -301,7 +302,7 @@ class ExpertWeights:
           O_out = (O // 2) if fs is not None else O
           can_fuse_probs = (fs is None and probs is not None and not hasattr(self, 'bias'))
           probs_flat = _as_contig(probs if isinstance(T, int) else probs.pad_to(probs.max_shape), dtypes.float32).flatten() if can_fuse_probs and probs is not None else None
-          tc_out_dt = out_dtype if (fs is not None and out_dtype == dtypes.half) else dtypes.float32
+          tc_out_dt = out_dtype if ((fs is not None and out_dtype == dtypes.half) or (fs is None and probs is None and out_dtype == dtypes.bfloat16)) else dtypes.float32
           if self.ggml_type == 40 and I % 64 == 0:
             sc_f32 = getattr(self, '_scale_f32', None)
             if sc_f32 is None and self.scale is not None: sc_f32 = self.scale.float().contiguous()
@@ -320,9 +321,9 @@ class ExpertWeights:
                 x_flat = x_nvfp4[0] if x_nvfp4 is not None else _as_contig(x_p, dtypes.half if x_p.dtype == dtypes.half else dtypes.float32).reshape(x_rows, I)
                 raw_out = cuda_moe_nvfp4_grouped_tc_soa(wq, wsc, x_flat, sel_flat, E, O, I, x_share, scale=sc_f32, pos_buf=use_pb, k_per_tok=slots, fused_situ=fs,
                                                         out_dtype=tc_out_dt, probs=probs_flat, slot_mask=is_slot_decode, slot_stride=slot_stride, pre_sorted=pre_sorted,
-                                                        nvfp4_out=nvfp4_out, x_nvfp4=x_nvfp4)
+                                                        nvfp4_out=nvfp4_out, x_nvfp4=x_nvfp4, rank_order=rank_order)
                 if nvfp4_out and isinstance(raw_out, tuple): return raw_out
-                used_fused_probs, keep_f16 = (probs_flat is not None), (tc_out_dt == dtypes.half)
+                used_fused_probs, keep_f16 = (probs_flat is not None), (tc_out_dt in (dtypes.half, dtypes.bfloat16))
             else:
               x_flat = _as_contig(x_p, dtypes.float32).reshape(x_rows, I)
               used_fused_probs, keep_f16 = False, False
@@ -862,8 +863,8 @@ class FFNBlock:
                         and gu.in_features % 64 == 0 and dn.in_features % 64 == 0 and (int(gu.weight.shape[1]) // 2) % 64 == 0
                         and _supports_hw_fp4(gu.weight.device))
       if use_nvfp4_pipe:
-        act_fp4 = gu(sel, h, fused_situ=self.config.situ, nvfp4_out=True, pre_sorted=pre_sorted)
-        x_down = dn(sel, h, probs=fuse_pr, pre_sorted=pre_sorted, x_nvfp4=act_fp4)
+        act_fp4 = gu(sel, h, fused_situ=self.config.situ, nvfp4_out=True, pre_sorted=pre_sorted, rank_order=True)
+        x_down = dn(sel, h, probs=None, out_dtype=dtypes.bfloat16, pre_sorted=pre_sorted, x_nvfp4=act_fp4, rank_order=True)
       else:
         act = gu(sel, h, fused_situ=self.config.situ, out_dtype=act_dt, pre_sorted=pre_sorted)
         x_down = dn(sel, act, probs=fuse_pr, pre_sorted=pre_sorted)
