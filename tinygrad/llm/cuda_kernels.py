@@ -9027,6 +9027,147 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 }}
 """
 
+_DENSE_FP8_GEMM_TC_PIPE_SMALL_SK_BODY = """
+#include <cuda_fp8.h>
+{x_helper}extern "C" __global__ void __launch_bounds__({threads}) {name}(
+    float* __restrict__ partial,
+    const uint4* __restrict__ w_u4,
+    const {x_ct}* __restrict__ x_in{pb_param}) {{
+  constexpr int M = {M};
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int TILE_M = {tile_m};
+  constexpr int TILE_N = {tile_n};
+  constexpr int THREADS = {threads};
+  constexpr int SK = {sk};
+  constexpr int W_STEP = THREADS / 4;
+  constexpr int W_ITERS = (TILE_N + W_STEP - 1) / W_STEP;
+  constexpr int N_PER_WARP = TILE_N / 4;
+  constexpr int NI_ITERS = N_PER_WARP / 8;
+  constexpr int X_U4 = I / 8;
+  constexpr int X_F4 = I / 4;
+  constexpr int W_U4 = I / 16;
+  constexpr int NB = I / 64;
+  constexpr int NB_PER_K = NB / SK;
+
+  int n0 = blockIdx.x * TILE_N;
+  int sk_id = blockIdx.y;
+  int blk0 = sk_id * NB_PER_K;
+  int blk1 = blk0 + NB_PER_K;
+  int m_eff = {m_eff_expr};
+  if (m_eff <= 0) return;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int wm = warp >> 2;
+  int wn = warp & 3;
+  int gq = lane >> 2;
+  int lt = lane & 3;
+
+  __shared__ __align__(16) __half sh_x[TILE_M][72];
+  __shared__ __align__(16) __half sh_w[TILE_N][72];
+
+  float d[NI_ITERS][4];
+  #pragma unroll
+  for (int ni = 0; ni < NI_ITERS; ni++) d[ni][0] = d[ni][1] = d[ni][2] = d[ni][3] = 0.0f;
+
+  int xm0 = tid >> 3;
+  int xk8 = tid & 7;
+  int wnr = tid >> 2;
+  int wkc = tid & 3;
+  int gm_a = xm0;
+  unsigned long long x_row_base = (unsigned long long)gm_a;
+  int gn0 = n0 + wnr;
+  int gn1 = n0 + W_STEP + wnr;
+
+  int nb0 = blk0;
+  uint4 xr0 = (gm_a < m_eff) ? {x_load_blk0} : make_uint4(0u, 0u, 0u, 0u);
+  uint4 wr0 = (wnr < TILE_N && gn0 < O) ? w_u4[(unsigned long long)gn0 * W_U4 + nb0 * 4 + wkc] : make_uint4(0u, 0u, 0u, 0u);
+  uint4 wr1 = (W_ITERS >= 2 && gn1 < O) ? w_u4[(unsigned long long)gn1 * W_U4 + nb0 * 4 + wkc] : make_uint4(0u, 0u, 0u, 0u);
+  __half2 hz = __floats2half2_rn(0.0f, 0.0f);
+
+  #define _CVT_FP8_ROW_SK(ROW_SH, GN, WR) do {{ \
+    __half2* _dst = reinterpret_cast<__half2*>(&sh_w[ROW_SH][wkc * 16]); \
+    if ((GN) < O) {{ \
+      const __nv_fp8x2_storage_t* _p = reinterpret_cast<const __nv_fp8x2_storage_t*>(&(WR)); \
+      _Pragma("unroll") \
+      for (int _e = 0; _e < 8; _e++) {{ \
+        __half2_raw _h = __nv_cvt_fp8x2_to_halfraw2(_p[_e], __NV_E4M3); \
+        _dst[_e] = *reinterpret_cast<__half2*>(&_h); \
+      }} \
+    }} else {{ \
+      _Pragma("unroll") \
+      for (int _e = 0; _e < 8; _e++) _dst[_e] = hz; \
+    }} \
+  }} while (0)
+
+  for (int blk = blk0; blk < blk1; blk++) {{
+    *reinterpret_cast<uint4*>(&sh_x[xm0][xk8 * 8]) = xr0;
+    if (wnr < TILE_N) {{ _CVT_FP8_ROW_SK(wnr, gn0, wr0); }}
+    if constexpr (W_ITERS >= 2) {{ _CVT_FP8_ROW_SK(W_STEP + wnr, gn1, wr1); }}
+    __syncthreads();
+
+    int nb1 = blk + 1;
+    if (nb1 < blk1) {{
+      if (gm_a < m_eff) xr0 = {x_load_nb1};
+      if (wnr < TILE_N && gn0 < O) wr0 = w_u4[(unsigned long long)gn0 * W_U4 + nb1 * 4 + wkc];
+      if (W_ITERS >= 2 && gn1 < O) wr1 = w_u4[(unsigned long long)gn1 * W_U4 + nb1 * 4 + wkc];
+    }}
+
+    #pragma unroll
+    for (int ks = 0; ks < 4; ks++) {{
+      unsigned int a0, a1, a2, a3;
+      ldmatrix_x4(a0, a1, a2, a3, &sh_x[wm * 16 + (lane & 15)][ks * 16 + ((lane >> 4) * 8)]);
+      #pragma unroll
+      for (int ni = 0; ni < NI_ITERS; ni++) {{
+        unsigned int b0, b1;
+        ldmatrix_x2(b0, b1, &sh_w[wn * N_PER_WARP + ni * 8 + (lane & 7)][ks * 16 + (((lane >> 3) & 1) * 8)]);
+        tc_mma_m16n8k16_f16(d[ni], a0, a1, a2, a3, b0, b1);
+      }}
+    }}
+    if (nb1 < blk1) __syncthreads();
+  }}
+  #undef _CVT_FP8_ROW_SK
+
+  int gm0 = wm * 16 + gq;
+  int gm1 = gm0 + 8;
+  unsigned long long sk_off = (unsigned long long)sk_id * M * O;
+  #pragma unroll
+  for (int ni = 0; ni < NI_ITERS; ni++) {{
+    int col = n0 + wn * N_PER_WARP + ni * 8 + 2 * lt;
+    if (gm0 < m_eff) {{
+      if (col < O) partial[sk_off + (unsigned long long)gm0 * O + col] = d[ni][0];
+      if (col + 1 < O) partial[sk_off + (unsigned long long)gm0 * O + col + 1] = d[ni][1];
+    }}
+    if (gm1 < m_eff) {{
+      if (col < O) partial[sk_off + (unsigned long long)gm1 * O + col] = d[ni][2];
+      if (col + 1 < O) partial[sk_off + (unsigned long long)gm1 * O + col + 1] = d[ni][3];
+    }}
+  }}
+}}
+"""
+
+_DENSE_FP8_SPLITK_REDUCE_BODY = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const float* __restrict__ partial,
+    const float* __restrict__ row_scale{pb_param}) {{
+  constexpr int M = {M};
+  constexpr int O = {O};
+  constexpr int SK = {sk};
+  constexpr unsigned long long STRIDE = (unsigned long long)M * O;
+  int m_eff = {m_eff_expr};
+  int tot = m_eff * O;
+  int idx = blockIdx.x * 256 + threadIdx.x;
+  if (idx >= tot) return;
+  float s = 0.0f;
+  #pragma unroll
+  for (int k = 0; k < SK; k++) s += partial[(unsigned long long)k * STRIDE + idx];
+  out[idx] = s * row_scale[idx % O];
+}}
+"""
+
 def cuda_dense_fp8_gemm_tc(w_fp8:Tensor, row_scale:Tensor, x:Tensor, M:int, O:int, I:int,
                            pos_buf:Tensor|None=None, qkv_mode:bool=False,
                            k_off:int=3072, v_off:int=4096, g_off:int=5120,
@@ -9090,6 +9231,42 @@ def cuda_dense_fp8_gemm_tc(w_fp8:Tensor, row_scale:Tensor, x:Tensor, M:int, O:in
         x_helper = ""
         x_load_0 = "x_in[x_row_base * X_U4 + xk8]"
         x_load_nb1 = "x_in[x_row_base * X_U4 + nb1 * 8 + xk8]"
+      use_sk = (not qkv_mode and small_tn in (32, 64) and ceildiv(O, small_tn) <= 48
+                and (I // 64) >= 16 and (I // 64) % 4 == 0 and M <= tile_m)
+      if use_sk:
+        sk = 4
+        x_load_blk0 = "_load_f32_to_h8(x_in, x_row_base * X_F4, nb0 * 16 + xk8 * 2)" if in_f32 else "x_in[x_row_base * X_U4 + nb0 * 8 + xk8]"
+        name_g = f"cuda_dense_fp8_tc_sk{sk}_{M}_{O}_{I}_{tile_m}x{small_tn}_{int(has_pb)}_{in_f32}"
+        src_g = _FP16_TC_MMA_HELPER + _DENSE_FP8_GEMM_TC_PIPE_SMALL_SK_BODY.format(
+          x_helper=x_helper, threads=threads, tile_m=tile_m, tile_n=small_tn, sk=sk, x_ct=x_ct,
+          x_load_blk0=x_load_blk0, x_load_nb1=x_load_nb1,
+          name=name_g, M=M, O=O, I=I, pb_param=pb_param, m_eff_expr=m_eff_expr)
+        lib_g = _compile_cuda(dev, name_g, src_g)
+        g0_sk = ceildiv(O, small_tn)
+        est_g = Estimates(ops=M * O * I * 2, mem=O * I + M * I * (4 if in_f32 else 2) + sk * M * O * 4)
+        part = Tensor.empty((sk, M, O), dtype=dtypes.float32, device=dev)
+
+        def fxn_sk_g(*uops:UOp) -> UOp:
+          lidx = UOp.special(threads, "lidx0")
+          gidx0 = UOp.special(g0_sk, "gidx0")
+          gidx1 = UOp.special(sk, "gidx1")
+          sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name_g, estimates=est_g))
+          return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_g), UOp(Ops.BINARY, arg=lib_g)))
+
+        p_out = part.custom_kernel(w_fp8, x_h, *extra, fxn=fxn_sk_g)[0]
+        name_r = f"cuda_dense_fp8_sk{sk}_red_{M}_{O}_{int(has_pb)}"
+        src_r = _DENSE_FP8_SPLITK_REDUCE_BODY.format(name=name_r, M=M, O=O, sk=sk, pb_param=pb_param, m_eff_expr=m_eff_expr)
+        lib_r = _compile_cuda(dev, name_r, src_r)
+        est_r = Estimates(ops=M * O * sk, mem=M * O * (sk + 1) * 4 + O * 4)
+        out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
+
+        def fxn_sk_r(*uops:UOp) -> UOp:
+          lidx = UOp.special(256, "lidx0")
+          gidx0 = UOp.special(ceildiv(M * O, 256), "gidx0")
+          sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name_r, estimates=est_r))
+          return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_r), UOp(Ops.BINARY, arg=lib_r)))
+
+        return out.custom_kernel(p_out, row_scale, *extra, fxn=fxn_sk_r)[0]
       name = f"cuda_dense_fp8_tc_p_{M}_{O}_{I}_{tile_m}x{small_tn}_{int(has_pb)}_{int(qkv_mode)}_{in_f32}"
       src = _FP16_TC_MMA_HELPER + _DENSE_FP8_GEMM_TC_PIPE_SMALL_BODY.format(
         x_helper=x_helper, threads=threads, tile_m=tile_m, tile_n=small_tn, x_ct=x_ct,
