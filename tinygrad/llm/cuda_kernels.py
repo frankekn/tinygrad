@@ -155,10 +155,10 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   constexpr int M_ROWS = {m_rows};
   constexpr int I4 = {i4};
   constexpr int ROWS_PER_TOK = {rows_per_tok};
-  int row = blockIdx.y;
+  int row = blockIdx.x;
   int m_eff = {m_eff_expr};
   if (row >= m_eff) return;
-  int k4 = blockIdx.x * 256 + threadIdx.x;
+  int k4 = blockIdx.y * 256 + threadIdx.x;
   if (k4 >= I4) return;
   unsigned long long idx = (unsigned long long)row * I4 + k4;
   float4 v = in_f4[idx];
@@ -194,8 +194,8 @@ def cuda_cast_f32_to_f16(x:Tensor, pos_buf:Tensor|None=None, rows_per_tok:int=1)
 
   def fxn(*uops:UOp) -> UOp:
     lidx = UOp.special(256, "lidx0")
-    gidx0 = UOp.special(g0, "gidx0")
-    gidx1 = UOp.special(m_rows, "gidx1")
+    gidx0 = UOp.special(m_rows, "gidx0")
+    gidx1 = UOp.special(g0, "gidx1")
     sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
 
@@ -262,11 +262,11 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   constexpr int N_BLK32 = I / 32;
   constexpr int I4 = I / 4;
   constexpr int ROWS_PER_TOK = {rows_per_tok};
-  int row = blockIdx.y;
+  int row = blockIdx.x;
   int m_eff = {m_eff_expr};
   if (row >= m_eff) return;
   int tid = threadIdx.x;
-  int blk32 = blockIdx.x * 32 + (tid >> 3);
+  int blk32 = blockIdx.y * 32 + (tid >> 3);
   if (blk32 >= N_BLK32) return;
   int lane8 = tid & 7;
   unsigned long long off4 = (unsigned long long)row * I4 + blk32 * 8 + lane8;
@@ -332,8 +332,8 @@ def cuda_quant_mxfp8(x:Tensor, pos_buf:Tensor|None=None, rows_per_tok:int=1) -> 
 
   def fxn(*uops:UOp) -> UOp:
     lidx = UOp.special(256, "lidx0")
-    gidx0 = UOp.special(g0, "gidx0")
-    gidx1 = UOp.special(m_rows, "gidx1")
+    gidx0 = UOp.special(m_rows, "gidx0")
+    gidx1 = UOp.special(g0, "gidx1")
     sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
 
@@ -349,10 +349,10 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   constexpr int I = {I};
   constexpr int KB = I / 16;
   constexpr int ROWS_PER_TOK = {rows_per_tok};
-  int row = blockIdx.y;
+  int row = blockIdx.x;
   int m_eff = {m_eff_expr};
   if (row >= m_eff) return;
-  int blk = blockIdx.x * 256 + threadIdx.x;
+  int blk = blockIdx.y * 256 + threadIdx.x;
   if (blk >= KB) return;
   float f[16];
   {load16_stmt}
@@ -431,8 +431,8 @@ def cuda_quant_nvfp4(x:Tensor, pos_buf:Tensor|None=None, rows_per_tok:int=1) -> 
 
   def fxn(*uops:UOp) -> UOp:
     lidx = UOp.special(256, "lidx0")
-    gidx0 = UOp.special(g0, "gidx0")
-    gidx1 = UOp.special(m_rows, "gidx1")
+    gidx0 = UOp.special(m_rows, "gidx0")
+    gidx1 = UOp.special(g0, "gidx1")
     sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
 
