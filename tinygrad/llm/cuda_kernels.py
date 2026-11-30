@@ -1563,6 +1563,68 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 }}
 """
 
+_SHORT_CONV_PAR_V4_SRC_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float4* __restrict__ out4,
+    const float4* __restrict__ state4,
+    const float4* __restrict__ x4,
+    const float4* __restrict__ w4,
+    const int* __restrict__ pos_buf{res_param}) {{
+  constexpr int B_SZ = {B};
+  constexpr int T_MAX = {T_max};
+  constexpr int TILE_T = {tile_t};
+  constexpr int C4 = {C4};
+  constexpr float INV_SQRT = {inv_sqrt}f;
+  constexpr int N_IN = {n_in};
+  constexpr int N_OUT = {n_out};
+  constexpr int N_COPY = {n_copy};
+  constexpr int NEW_BLK = {new_blk};
+
+  int c4 = blockIdx.x * 256 + threadIdx.x;
+  if (c4 >= C4) return;
+  int t0_tile = blockIdx.y * TILE_T;
+  int b = blockIdx.z;
+  int kv_b = (B_SZ == 1) ? pos_buf[3] : ((pos_buf[3] == 2) ? pos_buf[4 + B_SZ + b] : b);
+  int pos = (B_SZ > 1 && pos_buf[3] != 0) ? pos_buf[4 + b] : pos_buf[0];
+  int n_tok = pos_buf[1];
+  if (n_tok > T_MAX) n_tok = T_MAX;
+  if (pos < 0 || t0_tile >= n_tok) return;
+  int t_end = t0_tile + TILE_T;
+  if (t_end > n_tok) t_end = n_tok;
+
+  int c0 = c4 * 4;
+  float4 wa = w4[c0 + 0], wb = w4[c0 + 1], wc = w4[c0 + 2], wd = w4[c0 + 3];
+  float4 w0 = make_float4(wa.x, wb.x, wc.x, wd.x);
+  float4 w1 = make_float4(wa.y, wb.y, wc.y, wd.y);
+  float4 w2 = make_float4(wa.z, wb.z, wc.z, wd.z);
+  float4 w3 = make_float4(wa.w, wb.w, wc.w, wd.w);
+
+  unsigned long long sb = (unsigned long long)kv_b * 3 * C4 + c4;
+  unsigned long long xb = (unsigned long long)b * T_MAX;
+  auto get_x = [&](int idx) -> float4 {{
+    if (idx >= 0) return x4[(xb + idx) * C4 + c4];
+    if (pos == 0) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    return state4[sb + (unsigned long long)(idx + 3) * C4];
+  }};
+  float4 s0 = get_x(t0_tile - 3);
+  float4 s1 = get_x(t0_tile - 2);
+  float4 s2 = get_x(t0_tile - 1);
+
+  for (int t = t0_tile; t < t_end; t++) {{
+    unsigned long long bt = xb + t;
+    unsigned long long xidx = bt * C4 + c4;
+    float4 xv = x4[xidx];
+    float4 ov = make_float4(
+      (xv.x + (w0.x * s0.x + w1.x * s1.x + w2.x * s2.x + w3.x * xv.x)) * INV_SQRT,
+      (xv.y + (w0.y * s0.y + w1.y * s1.y + w2.y * s2.y + w3.y * xv.y)) * INV_SQRT,
+      (xv.z + (w0.z * s0.z + w1.z * s1.z + w2.z * s2.z + w3.z * xv.z)) * INV_SQRT,
+      (xv.w + (w0.w * s0.w + w1.w * s1.w + w2.w * s2.w + w3.w * xv.w)) * INV_SQRT);
+    {out_store}
+    s0 = s1; s1 = s2; s2 = xv;
+  }}
+}}
+"""
+
 _SHORT_CONV_STATE_UPD_TMPL = """
 extern "C" __global__ void __launch_bounds__(256) {name}(
     float* __restrict__ state,
@@ -1649,21 +1711,50 @@ def cuda_short_conv_step(state:Tensor, x:Tensor, weight_f32:Tensor, pos_buf:Tens
 
   b_sfx = f"_b{B}" if B > 1 else ""
   if T_max > (16 if getenv("FUSE_SHORT_CONV", 1) else 1):
-    tile_t = 16
-    g1 = ceildiv(T_max, tile_t)
-    name_a = f"cuda_short_conv_par_{T_max}_{C}_{int(has_taps)}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}"
-    src_a = _SHORT_CONV_PAR_SRC_TMPL.format(
-      name=name_a, B=B, T_max=T_max, tile_t=tile_t, C=C, H_kv=n_kv_heads, inv_sqrt=repr(inv_sqrt),
-      taps_param=taps_param, res_param=res_param, taps_load=taps_load, out_store=out_store,
-      has_res=int(has_res), n_in=n_in, n_out=n_out, n_copy=n_copy, new_blk=int(new_block))
-    lib_a = _compile_cuda(dev, name_a, src_a)
-    def fxn_a(*uops:UOp) -> UOp:
-      lidx = UOp.special(256, "lidx0")
-      gidx0 = UOp.special(g0, "gidx0")
-      gidx1 = UOp.special(g1, "gidx1")
-      gidx2 = UOp.special(B, "gidx2")
-      sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, gidx2, arg=KernelInfo(name=name_a, estimates=est))
-      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_a), UOp(Ops.BINARY, arg=lib_a)))
+    if (not has_taps) and (C % 4 == 0):
+      tile_t = 64
+      C4 = C // 4
+      g0_v4 = ceildiv(C4, 256)
+      g1 = ceildiv(T_max, tile_t)
+      if has_res:
+        rp_v4 = ",\n    const float4* __restrict__ res_xs4"
+        os_v4 = ("for (int n = 0; n < N_COPY; n++) out4[(bt * N_OUT + n) * C4 + c4] = res_xs4[(bt * N_IN + n) * C4 + c4];\n"
+                 "    if (NEW_BLK) out4[(bt * N_OUT + (N_OUT - 1)) * C4 + c4] = ov;\n"
+                 "    else { float4 rl = res_xs4[(bt * N_IN + (N_IN - 1)) * C4 + c4]; out4[(bt * N_OUT + (N_OUT - 1)) * C4 + c4] = make_float4(rl.x + ov.x, rl.y + ov.y, rl.z + ov.z, rl.w + ov.w); }")
+      elif has_rl:
+        rp_v4 = ",\n    const float4* __restrict__ res_last4"
+        os_v4 = "float4 rl = res_last4[xidx]; out4[xidx] = make_float4(rl.x + ov.x, rl.y + ov.y, rl.z + ov.z, rl.w + ov.w);"
+      else:
+        rp_v4 = ""
+        os_v4 = "out4[xidx] = ov;"
+      name_a = f"cuda_short_conv_par_v4_{T_max}_{C}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}"
+      src_a = _SHORT_CONV_PAR_V4_SRC_TMPL.format(
+        name=name_a, B=B, T_max=T_max, tile_t=tile_t, C4=C4, inv_sqrt=repr(inv_sqrt),
+        res_param=rp_v4, out_store=os_v4, n_in=n_in, n_out=n_out, n_copy=n_copy, new_blk=int(new_block))
+      lib_a = _compile_cuda(dev, name_a, src_a)
+      def fxn_a(*uops:UOp) -> UOp:
+        lidx = UOp.special(256, "lidx0")
+        gidx0 = UOp.special(g0_v4, "gidx0")
+        gidx1 = UOp.special(g1, "gidx1")
+        gidx2 = UOp.special(B, "gidx2")
+        sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, gidx2, arg=KernelInfo(name=name_a, estimates=est))
+        return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_a), UOp(Ops.BINARY, arg=lib_a)))
+    else:
+      tile_t = 16
+      g1 = ceildiv(T_max, tile_t)
+      name_a = f"cuda_short_conv_par_{T_max}_{C}_{int(has_taps)}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}"
+      src_a = _SHORT_CONV_PAR_SRC_TMPL.format(
+        name=name_a, B=B, T_max=T_max, tile_t=tile_t, C=C, H_kv=n_kv_heads, inv_sqrt=repr(inv_sqrt),
+        taps_param=taps_param, res_param=res_param, taps_load=taps_load, out_store=out_store,
+        has_res=int(has_res), n_in=n_in, n_out=n_out, n_copy=n_copy, new_blk=int(new_block))
+      lib_a = _compile_cuda(dev, name_a, src_a)
+      def fxn_a(*uops:UOp) -> UOp:
+        lidx = UOp.special(256, "lidx0")
+        gidx0 = UOp.special(g0, "gidx0")
+        gidx1 = UOp.special(g1, "gidx1")
+        gidx2 = UOp.special(B, "gidx2")
+        sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, gidx2, arg=KernelInfo(name=name_a, estimates=est))
+        return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_a), UOp(Ops.BINARY, arg=lib_a)))
     res_a = out.custom_kernel(state, x_c, weight_f32, pos_buf, *extra, fxn=fxn_a)
 
     has_hist = conv_hist is not None and T_max <= 16
@@ -1841,6 +1932,79 @@ _MOE_SUM_CONV_PAR_SRC_TMPL = """
 }}
 """
 
+_MOE_SUM_CONV_PAR_V4_SRC_TMPL = """
+{xd_hdr}extern "C" __global__ void __launch_bounds__(256) {name}(
+    float4* __restrict__ out4,
+    const float4* __restrict__ state4,
+    const {xd_ct4}* __restrict__ x_down4,
+    const float* __restrict__ probs,
+    const float4* __restrict__ w4,
+    const int* __restrict__ pos_buf{res_param}) {{
+  constexpr int B_SZ = {B};
+  constexpr int T_MAX = {T_max};
+  constexpr int TILE_T = {tile_t};
+  constexpr int K = {K};
+  constexpr int C4 = {C4};
+  constexpr float INV_SQRT = {inv_sqrt}f;
+  constexpr int N_IN = {n_in};
+  constexpr int N_OUT = {n_out};
+  constexpr int N_COPY = {n_copy};
+  constexpr int NEW_BLK = {new_blk};
+
+  int c4 = blockIdx.x * 256 + threadIdx.x;
+  if (c4 >= C4) return;
+  int t0_tile = blockIdx.y * TILE_T;
+  int b = blockIdx.z;
+  int kv_b = (B_SZ == 1) ? pos_buf[3] : ((pos_buf[3] == 2) ? pos_buf[4 + B_SZ + b] : b);
+  int pos = (B_SZ > 1 && pos_buf[3] != 0) ? pos_buf[4 + b] : pos_buf[0];
+  int n_tok = pos_buf[1];
+  if (n_tok > T_MAX) n_tok = T_MAX;
+  if (pos < 0 || t0_tile >= n_tok) return;
+  int t_end = t0_tile + TILE_T;
+  if (t_end > n_tok) t_end = n_tok;
+
+  int c0 = c4 * 4;
+  float4 wa = w4[c0 + 0], wb = w4[c0 + 1], wc = w4[c0 + 2], wd = w4[c0 + 3];
+  float4 w0 = make_float4(wa.x, wb.x, wc.x, wd.x);
+  float4 w1 = make_float4(wa.y, wb.y, wc.y, wd.y);
+  float4 w2 = make_float4(wa.z, wb.z, wc.z, wd.z);
+  float4 w3 = make_float4(wa.w, wb.w, wc.w, wd.w);
+
+  unsigned long long sb = (unsigned long long)kv_b * 3 * C4 + c4;
+  unsigned long long xb = (unsigned long long)b * T_MAX;
+  auto sum_k = [&](unsigned long long bt) -> float4 {{
+    float vx = 0.0f, vy = 0.0f, vz = 0.0f, vw = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < K; k++) {{
+      float p = probs[bt * K + k];
+      {xd_load4}
+      vx = fmaf(d0, p, vx); vy = fmaf(d1, p, vy); vz = fmaf(d2, p, vz); vw = fmaf(d3, p, vw);
+    }}
+    return make_float4(vx, vy, vz, vw);
+  }};
+  auto get_xv = [&](int idx) -> float4 {{
+    if (idx >= 0) return sum_k(xb + idx);
+    if (pos == 0) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    return state4[sb + (unsigned long long)(idx + 3) * C4];
+  }};
+  float4 s0 = get_xv(t0_tile - 3);
+  float4 s1 = get_xv(t0_tile - 2);
+  float4 s2 = get_xv(t0_tile - 1);
+
+  for (int t = t0_tile; t < t_end; t++) {{
+    unsigned long long bt = xb + t;
+    float4 xv = sum_k(bt);
+    float4 ov = make_float4(
+      (xv.x + (w0.x * s0.x + w1.x * s1.x + w2.x * s2.x + w3.x * xv.x)) * INV_SQRT,
+      (xv.y + (w0.y * s0.y + w1.y * s1.y + w2.y * s2.y + w3.y * xv.y)) * INV_SQRT,
+      (xv.z + (w0.z * s0.z + w1.z * s1.z + w2.z * s2.z + w3.z * xv.z)) * INV_SQRT,
+      (xv.w + (w0.w * s0.w + w1.w * s1.w + w2.w * s2.w + w3.w * xv.w)) * INV_SQRT);
+    {out_store}
+    s0 = s1; s1 = s2; s2 = xv;
+  }}
+}}
+"""
+
 _MOE_SUM_CONV_STATE_UPD_TMPL = """
 {xd_hdr}extern "C" __global__ void __launch_bounds__(256) {name}(
     float* __restrict__ state,
@@ -1923,21 +2087,60 @@ def cuda_moe_weighted_sum_conv(x_down:Tensor, probs:Tensor, state:Tensor, weight
 
   b_sfx = f"_b{B}" if B > 1 else ""
   if T_max > (16 if getenv("FUSE_MOE_SUM_CONV", 1) else 1):
-    tile_t = 16
-    g1 = ceildiv(T_max, tile_t)
-    name_a = f"cuda_moe_sum_conv_par_{T_max}_{K}_{C}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}{bf16_sfx}"
-    src_a = _MOE_SUM_CONV_PAR_SRC_TMPL.format(
-      name=name_a, B=B, T_max=T_max, tile_t=tile_t, K=K, C=C, inv_sqrt=repr(1.0 / math.sqrt(5.0)),
-      res_param=res_param, out_store=out_store, n_in=n_in, n_out=n_out, n_copy=n_copy, new_blk=int(new_block),
-      xd_hdr=xd_hdr, xd_ct=xd_ct, xd_load=xd_load)
-    lib_a = _compile_cuda(dev, name_a, src_a)
-    def fxn_a(*uops:UOp) -> UOp:
-      lidx = UOp.special(256, "lidx0")
-      gidx0 = UOp.special(g0, "gidx0")
-      gidx1 = UOp.special(g1, "gidx1")
-      gidx2 = UOp.special(B, "gidx2")
-      sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, gidx2, arg=KernelInfo(name=name_a, estimates=est))
-      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_a), UOp(Ops.BINARY, arg=lib_a)))
+    if C % 4 == 0:
+      tile_t = 64
+      C4 = C // 4
+      g0_v4 = ceildiv(C4, 256)
+      g1 = ceildiv(T_max, tile_t)
+      if has_res:
+        rp_v4 = ",\n    const float4* __restrict__ res_xs4"
+        os_v4 = ("for (int n = 0; n < N_COPY; n++) out4[(bt * N_OUT + n) * C4 + c4] = res_xs4[(bt * N_IN + n) * C4 + c4];\n"
+                 "    if (NEW_BLK) out4[(bt * N_OUT + (N_OUT - 1)) * C4 + c4] = ov;\n"
+                 "    else { float4 rl = res_xs4[(bt * N_IN + (N_IN - 1)) * C4 + c4]; out4[(bt * N_OUT + (N_OUT - 1)) * C4 + c4] = make_float4(rl.x + ov.x, rl.y + ov.y, rl.z + ov.z, rl.w + ov.w); }")
+      elif has_rl:
+        rp_v4 = ",\n    const float4* __restrict__ res_last4"
+        os_v4 = "float4 rl = res_last4[bt * C4 + c4]; out4[bt * C4 + c4] = make_float4(rl.x + ov.x, rl.y + ov.y, rl.z + ov.z, rl.w + ov.w);"
+      else:
+        rp_v4 = ""
+        os_v4 = "out4[bt * C4 + c4] = ov;"
+      if xd_bf16:
+        xd_ct4 = "uint2"
+        xd_load4 = ("uint2 _u2 = x_down4[(bt * K + k) * C4 + c4];\n"
+                    "      const __nv_bfloat162* _bp = reinterpret_cast<const __nv_bfloat162*>(&_u2);\n"
+                    "      float2 _f0 = __bfloat1622float2(_bp[0]); float2 _f1 = __bfloat1622float2(_bp[1]);\n"
+                    "      float d0 = _f0.x, d1 = _f0.y, d2 = _f1.x, d3 = _f1.y;")
+      else:
+        xd_ct4 = "float4"
+        xd_load4 = "float4 _d4 = x_down4[(bt * K + k) * C4 + c4]; float d0 = _d4.x, d1 = _d4.y, d2 = _d4.z, d3 = _d4.w;"
+      name_a = f"cuda_moe_sum_conv_par_v4_{T_max}_{K}_{C}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}{bf16_sfx}"
+      src_a = _MOE_SUM_CONV_PAR_V4_SRC_TMPL.format(
+        name=name_a, B=B, T_max=T_max, tile_t=tile_t, K=K, C4=C4, inv_sqrt=repr(1.0 / math.sqrt(5.0)),
+        res_param=rp_v4, out_store=os_v4, n_in=n_in, n_out=n_out, n_copy=n_copy, new_blk=int(new_block),
+        xd_hdr=xd_hdr, xd_ct4=xd_ct4, xd_load4=xd_load4)
+      lib_a = _compile_cuda(dev, name_a, src_a)
+      def fxn_a(*uops:UOp) -> UOp:
+        lidx = UOp.special(256, "lidx0")
+        gidx0 = UOp.special(g0_v4, "gidx0")
+        gidx1 = UOp.special(g1, "gidx1")
+        gidx2 = UOp.special(B, "gidx2")
+        sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, gidx2, arg=KernelInfo(name=name_a, estimates=est))
+        return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_a), UOp(Ops.BINARY, arg=lib_a)))
+    else:
+      tile_t = 16
+      g1 = ceildiv(T_max, tile_t)
+      name_a = f"cuda_moe_sum_conv_par_{T_max}_{K}_{C}_{int(has_res)}_{int(has_rl)}_{n_in}_{int(new_block)}{b_sfx}{bf16_sfx}"
+      src_a = _MOE_SUM_CONV_PAR_SRC_TMPL.format(
+        name=name_a, B=B, T_max=T_max, tile_t=tile_t, K=K, C=C, inv_sqrt=repr(1.0 / math.sqrt(5.0)),
+        res_param=res_param, out_store=out_store, n_in=n_in, n_out=n_out, n_copy=n_copy, new_blk=int(new_block),
+        xd_hdr=xd_hdr, xd_ct=xd_ct, xd_load=xd_load)
+      lib_a = _compile_cuda(dev, name_a, src_a)
+      def fxn_a(*uops:UOp) -> UOp:
+        lidx = UOp.special(256, "lidx0")
+        gidx0 = UOp.special(g0, "gidx0")
+        gidx1 = UOp.special(g1, "gidx1")
+        gidx2 = UOp.special(B, "gidx2")
+        sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, gidx2, arg=KernelInfo(name=name_a, estimates=est))
+        return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_a), UOp(Ops.BINARY, arg=lib_a)))
     res_a = out.custom_kernel(state, xd_c, pr_c, weight_f32, pos_buf, *extra, fxn=fxn_a)
 
     has_hist = conv_hist is not None and T_max <= 16
