@@ -4295,7 +4295,7 @@ _REL_FLASH_VERIFY_TC_SPLIT_BODY = """
 extern "C" __global__ void __launch_bounds__({threads}) {name}(
     float* __restrict__ partial,
     const float* __restrict__ q_in,
-    const {kv_vec_ct}* __restrict__ cache_kv_v,
+    const uint4* __restrict__ cache_kv_v,
     const float* __restrict__ rel_in,
     const float* __restrict__ rel_clip_w,
     const float* __restrict__ rel_bias_w,
@@ -4319,6 +4319,10 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
   constexpr int EXTENT = {extent};
   constexpr int R_STRIDE = {r_stride};
   constexpr int R_OFF = {r_off};
+  constexpr int KV_FP8 = {kv_fp8};
+  constexpr int ROW_U4 = KV_FP8 ? 8 : 16;
+  constexpr int N_U4 = 32 * ROW_U4;
+  constexpr int L_ITERS = (N_U4 + THREADS - 1) / THREADS;
   constexpr float REL_CLIP = {rel_clip}f;
   constexpr float LOG_ALPHA = {log_alpha}f;
   constexpr float LOG_FLOOR = {log_floor}f;
@@ -4372,7 +4376,8 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
   }}
 
   __shared__ __align__(16) __half sh_q[M_PAD][136];
-  __shared__ __align__(16) __half sh_kv[32][136];
+  __shared__ __align__(16) __half sh_k[32][136];
+  __shared__ __align__(16) __half sh_v[32][136];
   __shared__ __align__(16) float sh_rq[M_Q][16];
   __shared__ __align__(16) float sh_rb[RB_MAX][16];
 
@@ -4416,9 +4421,71 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
       sh_rq[qr][lane] = 0.0f;
     }}
   }}
-  __syncthreads();
 
-  {pf_kv_base_decl}
+  const uint4* k_base = cache_kv_v + ((((unsigned long long)0 * KV_B + kv_b) * H_KV + hkv) * KV_LEN) * ROW_U4;
+  const uint4* v_base = cache_kv_v + ((((unsigned long long)1 * KV_B + kv_b) * H_KV + hkv) * KV_LEN) * ROW_U4;
+  {ver_sc_base_decl}
+
+  auto prefetch_tile = [&](uint4* pref, const uint4* base, int tile_kb, int tile_cnt) {{
+    #pragma unroll
+    for (int li = 0; li < L_ITERS; li++) {{
+      int idx = tid + li * THREADS;
+      uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+      if (idx < N_U4) {{
+        int kr = KV_FP8 ? (idx >> 3) : (idx >> 4);
+        int col = KV_FP8 ? (idx & 7) : (idx & 15);
+        if (kr < tile_cnt) {{
+          int kp = tile_kb + kr;
+          int slot = (WINDOW > 0) ? (KV_POW2 ? (kp & (KV_LEN - 1)) : (kp % KV_LEN)) : kp;
+          raw = base[(unsigned long long)slot * ROW_U4 + col];
+        }}
+      }}
+      pref[li] = raw;
+    }}
+  }};
+
+  auto commit_tile = [&](__half sh[32][136], const uint4* pref, const float* sc_base, int tile_kb, int tile_cnt) {{
+    #pragma unroll
+    for (int li = 0; li < L_ITERS; li++) {{
+      int idx = tid + li * THREADS;
+      if (idx < N_U4) {{
+        if constexpr (KV_FP8 == 1) {{
+          int kr = idx >> 3;
+          int c16 = idx & 7;
+          uint4 raw = pref[li];
+          uint4 lo4 = make_uint4(0u, 0u, 0u, 0u);
+          uint4 hi4 = make_uint4(0u, 0u, 0u, 0u);
+          if (kr < tile_cnt) {{
+            int kp = tile_kb + kr;
+            int slot = (WINDOW > 0) ? (KV_POW2 ? (kp & (KV_LEN - 1)) : (kp % KV_LEN)) : kp;
+            {ver_fp8_dequant}
+          }}
+          *reinterpret_cast<uint4*>(&sh[kr][c16 * 16]) = lo4;
+          *reinterpret_cast<uint4*>(&sh[kr][c16 * 16 + 8]) = hi4;
+        }} else {{
+          int kr = idx >> 4;
+          int c8 = idx & 15;
+          *reinterpret_cast<uint4*>(&sh[kr][c8 * 8]) = pref[li];
+        }}
+      }}
+    }}
+  }};
+
+  auto stage_rb = [&](int tile_kb, int tile_cnt, bool& is_int, int& db) {{
+    is_int = (tile_cnt == 32) && (tile_kb + 31 < q_pos_min) && (WINDOW == 0 || (q_pos_max - tile_kb) < WINDOW) && (q_pos_min - (tile_kb + 31) >= EXTENT);
+    db = q_pos_min - (tile_kb + tile_cnt - 1);
+    if (db < 0) db = 0;
+    int d_top = q_pos_max - tile_kb;
+    if (!is_int && d_top >= 0 && db < EXTENT) {{
+      int d_hi = (d_top < EXTENT) ? d_top : (EXTENT - 1);
+      int n_rb = d_hi - db + 1;
+      for (int idx = tid; idx < n_rb * 4; idx += THREADS) {{
+        int dr = idx >> 2;
+        int c4 = idx & 3;
+        *reinterpret_cast<float4*>(&sh_rb[dr][c4 * 4]) = *reinterpret_cast<const float4*>(rel_bias_w + (db + dr) * 16 + c4 * 4);
+      }}
+    }}
+  }};
 
   int r0 = warp * 16 + gq;
   int r1 = r0 + 8;
@@ -4433,41 +4500,25 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
   #pragma unroll
   for (int di = 0; di < 16; di++) o[di][0] = o[di][1] = o[di][2] = o[di][3] = 0.0f;
 
+  // Prologue: load K(ks) into sh_k, stage rel_bias(ks), and start prefetching V(ks)
+  uint4 pref[L_ITERS];
+  int cnt0 = ke - ks;
+  if (cnt0 > 32) cnt0 = 32;
+  prefetch_tile(pref, k_base, ks, cnt0);
+  commit_tile(sh_k, pref, k_sc_base, ks, cnt0);
+  bool is_interior = false;
+  int d_base = 0;
+  stage_rb(ks, cnt0, is_interior, d_base);
+  prefetch_tile(pref, v_base, ks, cnt0);
+  __syncthreads();
+
   for (int kb = ks; kb < ke; kb += 32) {{
     int k_cnt = ke - kb;
     if (k_cnt > 32) k_cnt = 32;
+    int next_kb = kb + 32;
+    int next_cnt = (next_kb < ke) ? ((ke - next_kb > 32) ? 32 : (ke - next_kb)) : 0;
 
-    // 3a. Cooperative load of K tile into sh_kv[32][128]
-    #pragma unroll
-    for (int idx = tid; idx < 512; idx += THREADS) {{
-      int kr = idx >> 4;
-      int c8 = idx & 15;
-      uint4 kv4 = make_uint4(0u, 0u, 0u, 0u);
-      if (kr < k_cnt) {{
-        int kp = kb + kr;
-        int slot = (WINDOW > 0) ? (KV_POW2 ? (kp & (KV_LEN - 1)) : (kp % KV_LEN)) : kp;
-        {pf_k_load}
-      }}
-      *reinterpret_cast<uint4*>(&sh_kv[kr][c8 * 8]) = kv4;
-    }}
-
-    // 3b. Stage needed slice of rel_bias_w into sh_rb[RB_MAX][16] (skip on full interior far tiles)
-    bool is_interior = (k_cnt == 32) && (kb + 31 < q_pos_min) && (WINDOW == 0 || (q_pos_max - kb) < WINDOW) && (q_pos_min - (kb + 31) >= EXTENT);
-    int d_base = q_pos_min - (kb + k_cnt - 1);
-    if (d_base < 0) d_base = 0;
-    int d_top = q_pos_max - kb;
-    if (!is_interior && d_top >= 0 && d_base < EXTENT) {{
-      int d_hi = (d_top < EXTENT) ? d_top : (EXTENT - 1);
-      int n_rb = d_hi - d_base + 1;
-      for (int idx = tid; idx < n_rb * 4; idx += THREADS) {{
-        int dr = idx >> 2;
-        int c4 = idx & 3;
-        *reinterpret_cast<float4*>(&sh_rb[dr][c4 * 4]) = *reinterpret_cast<const float4*>(rel_bias_w + (d_base + dr) * 16 + c4 * 4);
-      }}
-    }}
-    __syncthreads();
-
-    // 3c. S = Q @ K^T via ldmatrix_x4 + ldmatrix_x2 + FP16-TC
+    // 3c. S = Q @ K^T via ldmatrix_x4 + ldmatrix_x2 + FP16-TC (overlapped with V(kb) prefetch)
     float s_acc[4][4];
     #pragma unroll
     for (int ni = 0; ni < 4; ni++) s_acc[ni][0] = s_acc[ni][1] = s_acc[ni][2] = s_acc[ni][3] = 0.0f;
@@ -4479,7 +4530,7 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
       #pragma unroll
       for (int ni = 0; ni < 4; ni++) {{
         unsigned int b0, b1;
-        ldmatrix_x2(b0, b1, &sh_kv[ni * 8 + (lane & 7)][kstep * 16 + (((lane >> 3) & 1) * 8)]);
+        ldmatrix_x2(b0, b1, &sh_k[ni * 8 + (lane & 7)][kstep * 16 + (((lane >> 3) & 1) * 8)]);
         tc_mma_m16n8k16_f16(s_acc[ni], a0, a1, a2, a3, b0, b1);
       }}
     }}
@@ -4567,23 +4618,12 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
       o[di][2] *= alpha1; o[di][3] *= alpha1;
     }}
 
-    // 3f. Cooperative load of V tile into sh_kv[32][128]
-    __syncthreads();
-    #pragma unroll
-    for (int idx = tid; idx < 512; idx += THREADS) {{
-      int kr = idx >> 4;
-      int c8 = idx & 15;
-      uint4 vv4 = make_uint4(0u, 0u, 0u, 0u);
-      if (kr < k_cnt) {{
-        int kp = kb + kr;
-        int slot = (WINDOW > 0) ? (KV_POW2 ? (kp & (KV_LEN - 1)) : (kp % KV_LEN)) : kp;
-        {pf_v_load}
-      }}
-      *reinterpret_cast<uint4*>(&sh_kv[kr][c8 * 8]) = vv4;
-    }}
+    // 3f. Commit prefetched V(kb) -> sh_v, prefetch K(next_kb) into registers, then BARRIER 1
+    commit_tile(sh_v, pref, v_sc_base, kb, k_cnt);
+    if (next_cnt > 0) prefetch_tile(pref, k_base, next_kb, next_cnt);
     __syncthreads();
 
-    // 3g. O += P @ V via ldmatrix_x2_trans + FP16-TC
+    // 3g. O += P @ V via ldmatrix_x2_trans + FP16-TC (overlapped with K(next_kb) prefetch)
     #pragma unroll
     for (int kstep = 0; kstep < 2; kstep++) {{
       __half2 h0 = __floats2half2_rn(p[kstep * 2][0], p[kstep * 2][1]);
@@ -4597,11 +4637,18 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
       #pragma unroll
       for (int di = 0; di < 16; di++) {{
         unsigned int b0, b1;
-        ldmatrix_x2_trans(b0, b1, &sh_kv[kstep * 16 + (lane & 15)][di * 8]);
+        ldmatrix_x2_trans(b0, b1, &sh_v[kstep * 16 + (lane & 15)][di * 8]);
         tc_mma_m16n8k16_f16(o[di], a0, a1, a2, a3, b0, b1);
       }}
     }}
-    if (kb + 32 < ke) __syncthreads();
+
+    // 3h. Commit prefetched K(next_kb) -> sh_k, stage rel_bias(next_kb), prefetch V(next_kb), BARRIER 2
+    if (next_cnt > 0) {{
+      commit_tile(sh_k, pref, k_sc_base, next_kb, next_cnt);
+      stage_rb(next_kb, next_cnt, is_interior, d_base);
+      prefetch_tile(pref, v_base, next_kb, next_cnt);
+      __syncthreads();
+    }}
   }}
 
   // 4. Write UNNORMALIZED partial O + m, l for _REL_FLASH_MERGE_SRC_TMPL
@@ -5859,13 +5906,48 @@ def cuda_rel_flash_attn(q_in:Tensor, cache_kv:Tensor, rel_in:Tensor, rel_clip_f3
   use_ver_qbatch = (2 <= T_max <= 16)
   ver_threads = 128
   if use_ver_qbatch:
-    S = (32 if B == 1 else 16) if window == 0 else (16 if B == 1 else 8)
+    if window == 0:
+      S = 18 if B == 1 else (9 if B in (2, 4) else (6 if B == 3 else 16))
+    else:
+      S = 16 if B == 1 else 8
     m_warps = ceildiv(T_max * (H // H_kv), 16)
     ver_threads = m_warps * 32
+    if kv_fp8:
+      ver_sc_base_decl = (
+        "const float* k_sc_base = kv_scale + (((unsigned long long)0 * KV_B + kv_b) * H_KV + hkv) * KV_LEN;\n"
+        "  const float* v_sc_base = kv_scale + (((unsigned long long)1 * KV_B + kv_b) * H_KV + hkv) * KV_LEN;"
+      )
+      ver_fp8_dequant = (
+        "__half2 _hsc = __float2half2_rn(sc_base[slot]);\n"
+        "            const __nv_fp8x2_storage_t* _p = reinterpret_cast<const __nv_fp8x2_storage_t*>(&raw);\n"
+        "            __half2_raw _r0 = __nv_cvt_fp8x2_to_halfraw2(_p[0], __NV_E4M3);\n"
+        "            __half2_raw _r1 = __nv_cvt_fp8x2_to_halfraw2(_p[1], __NV_E4M3);\n"
+        "            __half2_raw _r2 = __nv_cvt_fp8x2_to_halfraw2(_p[2], __NV_E4M3);\n"
+        "            __half2_raw _r3 = __nv_cvt_fp8x2_to_halfraw2(_p[3], __NV_E4M3);\n"
+        "            __half2_raw _r4 = __nv_cvt_fp8x2_to_halfraw2(_p[4], __NV_E4M3);\n"
+        "            __half2_raw _r5 = __nv_cvt_fp8x2_to_halfraw2(_p[5], __NV_E4M3);\n"
+        "            __half2_raw _r6 = __nv_cvt_fp8x2_to_halfraw2(_p[6], __NV_E4M3);\n"
+        "            __half2_raw _r7 = __nv_cvt_fp8x2_to_halfraw2(_p[7], __NV_E4M3);\n"
+        "            __half2 _h0 = __hmul2(*reinterpret_cast<__half2*>(&_r0), _hsc);\n"
+        "            __half2 _h1 = __hmul2(*reinterpret_cast<__half2*>(&_r1), _hsc);\n"
+        "            __half2 _h2 = __hmul2(*reinterpret_cast<__half2*>(&_r2), _hsc);\n"
+        "            __half2 _h3 = __hmul2(*reinterpret_cast<__half2*>(&_r3), _hsc);\n"
+        "            __half2 _h4 = __hmul2(*reinterpret_cast<__half2*>(&_r4), _hsc);\n"
+        "            __half2 _h5 = __hmul2(*reinterpret_cast<__half2*>(&_r5), _hsc);\n"
+        "            __half2 _h6 = __hmul2(*reinterpret_cast<__half2*>(&_r6), _hsc);\n"
+        "            __half2 _h7 = __hmul2(*reinterpret_cast<__half2*>(&_r7), _hsc);\n"
+        "            lo4 = make_uint4(*reinterpret_cast<unsigned int*>(&_h0), *reinterpret_cast<unsigned int*>(&_h1),\n"
+        "                             *reinterpret_cast<unsigned int*>(&_h2), *reinterpret_cast<unsigned int*>(&_h3));\n"
+        "            hi4 = make_uint4(*reinterpret_cast<unsigned int*>(&_h4), *reinterpret_cast<unsigned int*>(&_h5),\n"
+        "                             *reinterpret_cast<unsigned int*>(&_h6), *reinterpret_cast<unsigned int*>(&_h7));"
+      )
+    else:
+      ver_sc_base_decl = "const float* k_sc_base = nullptr; const float* v_sc_base = nullptr;"
+      ver_fp8_dequant = ""
     name_sp = f"cuda_rel_flash_ver_split_tc_{B}_{T_max}_{H}_{H_kv}_{S}_{kv_len}_{window}_{extent}_{r_stride}_{r_off}{kvb_sfx}{fp8_sfx}"
     src_sp = _FP16_TC_MMA_HELPER + _REL_FLASH_VERIFY_TC_SPLIT_BODY.format(
-      fp8_header=fp8_header, kv_vec_ct=kv_vec_ct, kvsc_param=kvsc_param,
-      pf_kv_base_decl=pf_kv_base_decl, pf_k_load=pf_k_load, pf_v_load=pf_v_load,
+      fp8_header=fp8_header, kvsc_param=kvsc_param,
+      kv_fp8=int(kv_fp8), ver_sc_base_decl=ver_sc_base_decl, ver_fp8_dequant=ver_fp8_dequant,
       name=name_sp, B=B, kv_b=kv_b_dim, T_max=T_max, m_warps=m_warps, threads=ver_threads, H=H, H_kv=H_kv, S=S,
       kv_len=kv_len, window=window, extent=extent, r_stride=r_stride, r_off=r_off,
       rel_clip=repr(float(rel_clip)), log_alpha=repr(float(log_alpha)), log_floor=repr(float(log_floor)))
