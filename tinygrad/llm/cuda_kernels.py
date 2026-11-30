@@ -6651,6 +6651,237 @@ def cuda_verify_reject_sample(logits:Tensor, tok_buf:Tensor, cand_ids_buf:Tensor
   return out.custom_kernel(lg_c, tb_c, ci_c, cp_c, tp_c, pos_buf, *extra, fxn=fxn)[0]
 
 
+_VERIFY_BV_FULL_ROWS_TMPL = """
+__device__ __forceinline__ unsigned long long bv_kmix(unsigned long long x) {{
+  x ^= x >> 30;
+  x *= 0xBF58476D1CE4E5B9ull;
+  x ^= x >> 27;
+  x *= 0x94D049BB133111EBull;
+  return x ^ (x >> 31);
+}}
+
+__device__ __forceinline__ float bv_res_u(unsigned long long seed, unsigned int pos, unsigned int id) {{
+  unsigned long long x = bv_kmix(seed ^ 0xA0761D6478BD642Full);
+  x = bv_kmix(x ^ ((unsigned long long)pos * 0xE7037ED1A0B428DBull));
+  x = bv_kmix(x ^ (unsigned long long)id);
+  float u = (float((unsigned int)(x >> 40)) + 0.5f) * (1.0f / 16777216.0f);
+  return fminf(u, __uint_as_float(0x3F7FFFFFu));
+}}
+
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    int* __restrict__ bv_out,
+    const float* __restrict__ logits,
+    const int* __restrict__ cand_ids,
+    const float* __restrict__ cand_probs,
+    const float* __restrict__ temp_buf,
+    const int* __restrict__ pos_buf{seed_param}) {{
+  constexpr int B_SZ = {B};
+  constexpr int T_SZ = {T};
+  constexpr int V_PAD = {v_pad};
+  constexpr int V = {v_real};
+  constexpr float CAP = {cap}f;
+  constexpr int PER_ROW_TEMP = {per_row_temp};
+  constexpr int CAND_DEPTH = {cand_depth};
+  constexpr int TOP = 16;
+
+  int row_idx = blockIdx.x;
+  int b = row_idx / T_SZ;
+  int t = row_idx % T_SZ;
+  int tid = threadIdx.x;
+  int lane = tid & 31;
+  int warp = tid >> 5;
+
+  int* out_row = bv_out + (unsigned long long)row_idx * 20;
+  int p0 = (B_SZ > 1 && pos_buf[3] != 0) ? pos_buf[4 + b] : pos_buf[0];
+  if (p0 < 0) {{
+    if (tid < 20) out_row[tid] = 0;
+    return;
+  }}
+  float temp = PER_ROW_TEMP ? temp_buf[b] : temp_buf[0];
+  float inv_t = (temp > 1e-6f) ? (1.0f / temp) : 0.0f;
+  unsigned int step_pos = (unsigned int)(p0 + t + 1);
+  {seed_load}
+  const float* row = logits + (unsigned long long)row_idx * V_PAD;
+
+  __shared__ float sh_v[8];
+  __shared__ int sh_i[8];
+
+  // Case A: Greedy (T == 0), 1-pass exact argmax bit-exact with cuda_sample_logits
+  if (inv_t <= 0.0f) {{
+    float best_v = -1e38f;
+    int best_i = 0;
+    for (int i = tid; i < V; i += 256) {{
+      float v = row[i];
+      if (CAP > 0.0f) v = CAP * tanhf(v / CAP);
+      if (v > best_v || (v == best_v && i < best_i)) {{ best_v = v; best_i = i; }}
+    }}
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {{
+      float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+      int oi = __shfl_down_sync(0xffffffffu, best_i, off);
+      if (ov > best_v || (ov == best_v && oi < best_i)) {{ best_v = ov; best_i = oi; }}
+    }}
+    if (lane == 0) {{ sh_v[warp] = best_v; sh_i[warp] = best_i; }}
+    __syncthreads();
+    if (tid == 0) {{
+      float bv = sh_v[0];
+      int bi = sh_i[0];
+      for (int w = 1; w < 8; w++) {{
+        if (sh_v[w] > bv || (sh_v[w] == bv && sh_i[w] < bi)) {{ bv = sh_v[w]; bi = sh_i[w]; }}
+      }}
+      out_row[0] = bi;
+      out_row[1] = 1;
+    }}
+    return;
+  }}
+
+  // Case B: Full-Vocab Block Verification (1-pass compressed 17-outcome row)
+  __shared__ int sh_cid[TOP];
+  if (t < T_SZ - 1 && t < CAND_DEPTH) {{
+    if (tid < TOP) {{
+      unsigned long long cbase = (unsigned long long)(b * CAND_DEPTH + t) * TOP;
+      int cid = cand_ids[cbase + tid];
+      float cpr = cand_probs[cbase + tid];
+      sh_cid[tid] = (cpr > 0.0f && cid >= 0 && cid < V) ? cid : -1;
+    }}
+    __syncthreads();
+    if (tid == 0) {{
+      for (int c = 1; c < TOP; ++c) {{
+        int idc = sh_cid[c];
+        if (idc >= 0) {{
+          for (int p = 0; p < c; ++p) {{
+            if (sh_cid[p] == idc) {{ sh_cid[c] = -1; break; }}
+          }}
+        }}
+      }}
+    }}
+    __syncthreads();
+  }} else {{
+    if (tid < TOP) sh_cid[tid] = -1;
+    __syncthreads();
+  }}
+
+  int c_id[TOP];
+  #pragma unroll
+  for (int c = 0; c < TOP; ++c) c_id[c] = sh_cid[c];
+
+  float m_loc = -1e38f;
+  float s_loc = 0.0f;
+  float out_v = -1e38f;
+  int out_i = -1;
+  for (int i = tid; i < V; i += 256) {{
+    bool in_cand = false;
+    #pragma unroll
+    for (int c = 0; c < TOP; ++c) {{
+      if (i == c_id[c]) in_cand = true;
+    }}
+    if (in_cand) continue;
+    float v = row[i];
+    if (CAP > 0.0f) v = CAP * tanhf(v / CAP);
+    v *= inv_t;
+    if (v > m_loc) {{
+      s_loc = s_loc * expf(m_loc - v) + 1.0f;
+      m_loc = v;
+    }} else {{
+      s_loc += expf(v - m_loc);
+    }}
+    float g = -logf(-logf(bv_res_u(kseed, step_pos, (unsigned int)i)));
+    float gv = v + g;
+    if (out_i < 0 || gv > out_v || (gv == out_v && i < out_i)) {{ out_v = gv; out_i = i; }}
+  }}
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {{
+    float om = __shfl_down_sync(0xffffffffu, m_loc, off);
+    float os = __shfl_down_sync(0xffffffffu, s_loc, off);
+    if (om > m_loc) {{
+      s_loc = s_loc * expf(m_loc - om) + os;
+      m_loc = om;
+    }} else if (os > 0.0f) {{
+      s_loc += os * expf(om - m_loc);
+    }}
+    float ov = __shfl_down_sync(0xffffffffu, out_v, off);
+    int oi = __shfl_down_sync(0xffffffffu, out_i, off);
+    if (oi >= 0 && (out_i < 0 || ov > out_v || (ov == out_v && oi < out_i))) {{ out_v = ov; out_i = oi; }}
+  }}
+  __shared__ float sh_m[8];
+  __shared__ float sh_s[8];
+  if (lane == 0) {{ sh_m[warp] = m_loc; sh_s[warp] = s_loc; sh_v[warp] = out_v; sh_i[warp] = out_i; }}
+  __syncthreads();
+  if (tid < TOP) {{
+    int cid = sh_cid[tid];
+    float vc = -1e38f;
+    if (cid >= 0) {{
+      float rv = row[cid];
+      if (CAP > 0.0f) rv = CAP * tanhf(rv / CAP);
+      vc = rv * inv_t;
+    }}
+    out_row[4 + tid] = __float_as_int(vc);
+  }}
+  if (tid == 0) {{
+    float mt = sh_m[0];
+    float st = sh_s[0];
+    float bv = sh_v[0];
+    int bi = sh_i[0];
+    for (int w = 1; w < 8; w++) {{
+      float om = sh_m[w], os = sh_s[w];
+      if (om > mt) {{
+        st = st * expf(mt - om) + os;
+        mt = om;
+      }} else if (os > 0.0f) {{
+        st += os * expf(om - mt);
+      }}
+      float ov = sh_v[w];
+      int oi = sh_i[w];
+      if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {{ bv = ov; bi = oi; }}
+    }}
+    out_row[0] = bi;
+    out_row[1] = 0;
+    out_row[2] = __float_as_int(mt);
+    out_row[3] = __float_as_int(st);
+  }}
+}}
+"""
+
+
+def cuda_verify_bv_full_rows(logits:Tensor, cand_ids_buf:Tensor, cand_probs_buf:Tensor,
+                             temp_buf:Tensor, pos_buf:Tensor, vocab_size:int, logit_softcap:float,
+                             out_buf:Tensor|None=None, seed_buf:Tensor|None=None, cand_depth:int=7) -> Tensor:
+  if logits.ndim == 3:
+    B, T, v_pad = int(logits.shape[0]), int(logits.shape[1]), int(logits.shape[2])
+  else:
+    B, T, v_pad = int(logits.shape[0]), 1, int(logits.shape[-1])
+  dev = logits.device
+  assert isinstance(dev, str)
+  per_row_temp = int(int(temp_buf.numel()) >= B and B > 1)
+  has_seed = int(seed_buf is not None)
+  name = f"cuda_verify_bv_full_rows_{v_pad}_{vocab_size}_{int(logit_softcap * 10)}_b{B}_t{T}_prt{per_row_temp}_s{has_seed}_d{cand_depth}"
+  seed_param = ",\n    const int* __restrict__ seed_buf" if has_seed else ""
+  if has_seed:
+    seed_load = ("int slot_s = (B_SZ == 1) ? pos_buf[3] : ((pos_buf[3] == 2) ? pos_buf[4 + B_SZ + b] : b);\n"
+                 "  unsigned long long kseed = ((unsigned long long)(unsigned int)seed_buf[slot_s * 2 + 1] << 32) | (unsigned long long)(unsigned int)seed_buf[slot_s * 2 + 0];")
+  else:
+    seed_load = "unsigned long long kseed = (unsigned long long)(unsigned int)(pos_buf[2] * 1315423911u + b * 2654435761u + 17u);"
+  src = _VERIFY_BV_FULL_ROWS_TMPL.format(
+    name=name, B=B, T=T, v_pad=v_pad, v_real=vocab_size, cap=repr(float(logit_softcap)),
+    per_row_temp=per_row_temp, cand_depth=cand_depth, seed_param=seed_param, seed_load=seed_load)
+  lib = _compile_cuda(dev, name, src)
+  est = Estimates(ops=B * T * vocab_size * 10, mem=B * T * vocab_size * 4)
+  lg_c = _as_contig(logits, dtypes.float32)
+  ci_c = _as_contig(cand_ids_buf, dtypes.int32)
+  cp_c = _as_contig(cand_probs_buf, dtypes.float32)
+  tp_c = _as_contig(temp_buf, dtypes.float32)
+  out = out_buf if out_buf is not None else Tensor.empty((B * T * 20,), dtype=dtypes.int32, device=dev)
+  extra: list[Tensor] = [seed_buf] if has_seed and seed_buf is not None else []
+
+  def fxn(*uops:UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(B * T, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(lg_c, ci_c, cp_c, tp_c, pos_buf, *extra, fxn=fxn)[0]
+
+
 # ***************** Stage 3A: Expert-Grouped MoE & Blackwell sm_121 Tensor Core GEMMs *****************
 
 _MOE_GROUP_SORT_TMPL = """
@@ -13217,6 +13448,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   constexpr int TOP = 16;
   constexpr float CAP = {cap}f;
   constexpr int OUT_CAND = {out_cand};
+  constexpr int BV_CTX_CH = {bv_ctx_ch};
   __shared__ float pg[RANK];
   __shared__ float sc[TOP];
   __shared__ float q_sh[TOP];
@@ -13287,7 +13519,24 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
       for (int c = 0; c < TOP; ++c) q_sh[c] = scaled[c] * inv_z;
       int id = cand[(unsigned long long)r * 2 * TOP + best];
       walk[t] = id;
-      ch[t] = q_sh[best];
+      if (BV_CTX_CH) {{
+        float h_max = -1e38f;
+        float h_sc[TOP];
+        for (int c = 0; c < TOP; ++c) {{
+          h_sc[c] = CAP * tanhf(__int_as_float(cand[(unsigned long long)r * 2 * TOP + TOP + c]) / CAP) * scale_t;
+          if (h_sc[c] > h_max) h_max = h_sc[c];
+        }}
+        float hz = 0.0f;
+        float hz2 = 0.0f;
+        for (int c = 0; c < TOP; ++c) {{
+          float e = expf(h_sc[c] - h_max);
+          hz += e;
+          hz2 += e * e;
+        }}
+        ch[t] = (inv_t > 0.0f) ? (hz2 / (hz * hz)) : (1.0f / hz);
+      }} else {{
+        ch[t] = q_sh[best];
+      }}
       prev_s = id;
     }}
     __syncthreads();
@@ -13296,7 +13545,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 }}
 """
 _DFLASH2_SELECT_TMPL = (_DFLASH2_SELECT_RAW_TMPL
-  .replace("{out_cand}", "0").replace("{cand_out_params}", "")
+  .replace("{out_cand}", "0").replace("{bv_ctx_ch}", "0").replace("{cand_out_params}", "")
   .replace("{cand_zero_stmt}", "").replace("{cand_store_stmt}", ""))
 
 def cuda_dflash2_top16_select(logits_f32:Tensor, g_f32:Tensor, anchors_i32:Tensor,
@@ -13304,7 +13553,7 @@ def cuda_dflash2_top16_select(logits_f32:Tensor, g_f32:Tensor, anchors_i32:Tenso
                               vocab_size:int=200058, cap:float=30.0,
                               walks_buf:Tensor|None=None, chances_buf:Tensor|None=None,
                               cand_ids_buf:Tensor|None=None, cand_probs_buf:Tensor|None=None,
-                              short_to_full:Tensor|None=None):
+                              short_to_full:Tensor|None=None, bv_ctx_chances:bool=False):
   R, v_pad = int(logits_f32.shape[0]), int(logits_f32.shape[1])
   assert R % 7 == 0 and int(g_f32.shape[0]) == R and int(g_f32.shape[1]) == 256
   S = R // 7
@@ -13349,14 +13598,15 @@ def cuda_dflash2_top16_select(logits_f32:Tensor, g_f32:Tensor, anchors_i32:Tenso
   cand_out = cand.custom_kernel(res_p[0], res_p[1], *extra_m, fxn=fxn_m)[0]
 
   out_cand = int(cand_ids_buf is not None and cand_probs_buf is not None)
-  name_s = f"cuda_dflash2_select_{int(cap * 10)}" + ("_c1" if out_cand else "")
+  bv_ctx_ch = int(bv_ctx_chances)
+  name_s = f"cuda_dflash2_select_{int(cap * 10)}" + ("_c1" if out_cand else "") + ("_bvch" if bv_ctx_ch else "")
   cand_out_params = "\n    int* __restrict__ cand_ids,\n    float* __restrict__ cand_probs," if out_cand else ""
   cand_zero_stmt = ("if (tid < DEPTH * TOP) { cand_ids[(unsigned long long)s * DEPTH * TOP + tid] = 0; "
                     "cand_probs[(unsigned long long)s * DEPTH * TOP + tid] = 0.0f; }") if out_cand else ""
   cand_store_stmt = ("if (tid < TOP) { cand_ids[(unsigned long long)r * TOP + tid] = cand[(unsigned long long)r * 2 * TOP + tid]; "
                      "cand_probs[(unsigned long long)r * TOP + tid] = q_sh[tid]; }") if out_cand else ""
   src_s = _DFLASH2_SELECT_RAW_TMPL.format(
-    name=name_s, cap=repr(float(cap)), out_cand=out_cand, cand_out_params=cand_out_params,
+    name=name_s, cap=repr(float(cap)), out_cand=out_cand, bv_ctx_ch=bv_ctx_ch, cand_out_params=cand_out_params,
     cand_zero_stmt=cand_zero_stmt, cand_store_stmt=cand_store_stmt)
   lib_s = _compile_cuda(dev, name_s, src_s)
   est_s = Estimates(ops=S * 7 * 16 * 256 * 2, mem=S * 7 * 17 * 256 * 2)

@@ -16,7 +16,7 @@ from tinygrad.llm.cuda_kernels import (cuda_custom_kernels_supported, raw_native
                                        cuda_moe_group_sort, cuda_moe_router_topk, cuda_moe_router_topk_group_sort, cuda_situ_act, cuda_short_conv_step,
                                        cuda_moe_weighted_sum_conv, cuda_attn_res_mix, cuda_rmsnorm,
                                        cuda_loop_ctrl_down, cuda_loop_ctrl_gate, cuda_rel_kv_prep,
-                                       cuda_rel_flash_attn, cuda_sample_logits, cuda_verify_reject_sample, cuda_write_i32_buf,
+                                       cuda_rel_flash_attn, cuda_sample_logits, cuda_verify_reject_sample, cuda_verify_bv_full_rows, cuda_write_i32_buf,
                                        cuda_write_f32_buf, cuda_write_u64_buf, cuda_read_i32_buf,
                                        CUDAGraphRunner, GenericCUDAGraph, cuda_conv_rewind_batch, cuda_pack_taps_bf16)
 from tinygrad.llm.hf import hf_load
@@ -2142,30 +2142,39 @@ class Transformer:
       self._pf_taps_states[chunk_size] = st
     return st
 
-  def _ensure_verify_state(self, B_use:int, T_ver:int=8, reject:bool=False):
+  def _ensure_verify_state(self, B_use:int, T_ver:int=8, reject:bool=False, bv:bool=False):
     import ctypes
     assert self._pos_buf is not None and self._spec_enabled
-    key = (B_use, T_ver, bool(reject))
+    mode = 2 if bv else (1 if reject else 0)
+    key = (B_use, T_ver, mode)
     st = self._verify_states.get(key)
     if st is None:
       dev = self._pos_buf.device
       tok_buf = Tensor.zeros(B_use, T_ver, dtype=dtypes.int32, device=dev).realize()
       temp_buf = Tensor.zeros(B_use, dtype=dtypes.float32, device=dev).realize()
-      out_buf = Tensor.zeros(B_use, T_ver, dtype=dtypes.int32, device=dev).realize()
+      out_elems = (B_use * T_ver * 20) if bv else (B_use * T_ver)
+      out_buf = Tensor.zeros((out_elems,) if bv else (B_use, T_ver), dtype=dtypes.int32, device=dev).realize()
       taps_buf = Tensor.zeros(B_use, T_ver, 4, self.config.dim, dtype=dtypes.bfloat16, device=dev).realize()
       cand_depth = 7 if T_ver <= 8 else (T_ver - 1)
-      cand_ids_buf = Tensor.zeros(B_use, cand_depth, 16, dtype=dtypes.int32, device=dev).realize() if reject else None
-      cand_probs_buf = Tensor.zeros(B_use, cand_depth, 16, dtype=dtypes.float32, device=dev).realize() if reject else None
+      need_cand = bool(reject or bv)
+      cand_ids_buf = Tensor.zeros(B_use, cand_depth, 16, dtype=dtypes.int32, device=dev).realize() if need_cand else None
+      cand_probs_buf = Tensor.zeros(B_use, cand_depth, 16, dtype=dtypes.float32, device=dev).realize() if need_cand else None
       h_tok = (ctypes.c_int32 * (B_use * T_ver))()
       h_pos = (ctypes.c_int32 * 16)()
       h_temp = (ctypes.c_float * B_use)()
-      h_out = (ctypes.c_int32 * (B_use * T_ver))()
+      h_out = (ctypes.c_int32 * out_elems)()
       @TinyJit
       def _jit_ver():
         res = self._forward_body(tok_buf, (0,), capture_taps=True, all_logits=True, taps_out_buf=taps_buf)
         assert isinstance(res, tuple)
         logits, taps = res
-        if reject:
+        if bv:
+          assert cand_ids_buf is not None and cand_probs_buf is not None
+          sampled = cuda_verify_bv_full_rows(
+            logits, cand_ids_buf, cand_probs_buf, temp_buf, self._pos_buf,
+            self.config.vocab_size, self.config.logit_softcap,
+            out_buf=out_buf, seed_buf=self._seed_buf, cand_depth=cand_depth)
+        elif reject:
           assert cand_ids_buf is not None and cand_probs_buf is not None
           sampled = cuda_verify_reject_sample(
             logits, tok_buf, cand_ids_buf, cand_probs_buf, temp_buf, self._pos_buf,
@@ -2260,7 +2269,8 @@ class Transformer:
 
   def verify_step_slots(self, slot_ids:list[int], tok_blocks:list[list[int]], positions:list[int], temps:list[float],
                         seeds:list[int]|None=None, t_ver:int=8,
-                        cand_ids_src:Tensor|None=None, cand_probs_src:Tensor|None=None) -> tuple[list[list[int]], Tensor]:
+                        cand_ids_src:Tensor|None=None, cand_probs_src:Tensor|None=None,
+                        bv:bool=False) -> tuple[list[list[int]], Tensor]:
     import ctypes
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
@@ -2269,9 +2279,12 @@ class Transformer:
     B_use = len(slot_ids)
     T_ver = int(t_ver)
     assert T_ver in (2, 4, 8, 12, 16)
-    use_reject = (cand_ids_src is not None and cand_probs_src is not None)
+    has_cand = (cand_ids_src is not None and cand_probs_src is not None)
+    use_bv = bool(bv and has_cand)
+    use_reject = bool((not use_bv) and has_cand)
     cand_depth = 7 if T_ver <= 8 else (T_ver - 1)
-    vgraph, tok_buf, temp_buf, out_buf, taps_buf, cand_ids_buf, cand_probs_buf, h_tok, h_pos, h_temp, h_out = self._ensure_verify_state(B_use, T_ver, reject=use_reject)
+    vgraph, tok_buf, temp_buf, out_buf, taps_buf, cand_ids_buf, cand_probs_buf, h_tok, h_pos, h_temp, h_out = self._ensure_verify_state(
+      B_use, T_ver, reject=use_reject, bv=use_bv)
     dev = Device[self._pos_buf.device]
     stream = dev.streams[0]
     check(cuda.cuCtxSetCurrent(dev.context))
@@ -2295,15 +2308,16 @@ class Transformer:
     check(cuda.cuMemcpyHtoDAsync_v2(tok_buf.uop.buffer._buf, ctypes.addressof(h_tok), B_use * T_ver * 4, stream))
     check(cuda.cuMemcpyHtoDAsync_v2(self._pos_buf.uop.buffer._buf, ctypes.addressof(h_pos), pos_nbytes, stream))
     check(cuda.cuMemcpyHtoDAsync_v2(temp_buf.uop.buffer._buf, ctypes.addressof(h_temp), B_use * 4, stream))
-    if use_reject:
+    if use_reject or use_bv:
       assert cand_ids_buf is not None and cand_probs_buf is not None and cand_ids_src is not None and cand_probs_src is not None
       nbytes_c = B_use * cand_depth * 16 * 4
       check(cuda.cuMemcpyDtoDAsync_v2(cand_ids_buf.uop.buffer._buf, cand_ids_src.uop.buffer._buf, nbytes_c, stream))
       check(cuda.cuMemcpyDtoDAsync_v2(cand_probs_buf.uop.buffer._buf, cand_probs_src.uop.buffer._buf, nbytes_c, stream))
     vgraph.run()
-    check(cuda.cuMemcpyDtoHAsync_v2(ctypes.addressof(h_out), out_buf.uop.buffer._buf, B_use * T_ver * 4, stream))
+    stride_out = (T_ver * 20) if use_bv else T_ver
+    check(cuda.cuMemcpyDtoHAsync_v2(ctypes.addressof(h_out), out_buf.uop.buffer._buf, B_use * stride_out * 4, stream))
     check(cuda.cuStreamSynchronize(stream))
-    return [[int(h_out[bi * T_ver + t_i]) for t_i in range(T_ver)] for bi in range(B_use)], taps_buf
+    return [[int(h_out[bi * stride_out + k]) for k in range(stride_out)] for bi in range(B_use)], taps_buf
 
   def warmup_batched(self, chunk_size:int|None=None):
     cs = chunk_size or getenv("CUDA_PREFILL_CHUNK", 1024)

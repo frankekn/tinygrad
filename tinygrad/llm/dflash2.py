@@ -1,5 +1,5 @@
 from __future__ import annotations
-import ctypes, json, os, pathlib, struct, time
+import ctypes, json, math, os, pathlib, struct, time
 from dataclasses import dataclass
 from tinygrad import Tensor, TinyJit, Device, dtypes, nn
 from tinygrad.helpers import getenv
@@ -20,6 +20,179 @@ DFLASH_CKPT_TOK = 1024
 
 def _f32_to_i32(x:float) -> int:
   return struct.unpack("<i", struct.pack("<f", float(x)))[0]
+
+
+def _i32_to_f32(x:int) -> float:
+  return struct.unpack("<f", struct.pack("<i", int(x)))[0]
+
+
+def _bv_mix64(x:int) -> int:
+  z = (int(x) + 0x9E3779B97F4A7C15) & 0xffffffffffffffff
+  z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xffffffffffffffff
+  z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xffffffffffffffff
+  return (z ^ (z >> 31)) & 0xffffffffffffffff
+
+
+def _bv_u01(seed:int, idx:int) -> float:
+  h = _bv_mix64(int(seed) ^ ((int(idx) + 1) * 0xD1B54A32D192ED03))
+  return ((h >> 11) + 0.5) * (1.0 / 9007199254740992.0)
+
+
+def block_verify_slot(walk:list[int], bv_rows, cand_ids, cand_probs, t_ver:int, host_seed:int,
+                      eos_ids:set[int]|None=None, max_emit:int=8) -> list[int]:
+  """Exact Full-Vocab Block Verification (Sun et al., ICLR 2025 Alg. 2) with 17-outcome compressed
+  target rows (16 candidates + 1 GPU-sampled outside token) and target-law continuation draws."""
+  g = int(t_ver) - 1
+  if int(bv_rows[1]) == 1:
+    # Greedy T == 0: exact deterministic argmax match
+    acc = 0
+    while acc < g and int(bv_rows[acc * 20]) == int(walk[acc + 1]):
+      if eos_ids is not None and int(walk[acc + 1]) in eos_ids: break
+      if acc + 1 >= max_emit: break
+      acc += 1
+    bonus = int(bv_rows[acc * 20])
+    return [int(walk[1 + k]) for k in range(acc)] + [bonus]
+
+  # Parse each draft row 0..g-1 into exact float64 (active_ids, p_c, p_out, active_q, out_tok)
+  rows: list[tuple[list[int], list[float], float, list[float], int]] = []
+  for i in range(g):
+    r_off = i * 20
+    c_off = i * 16
+    out_tok = int(bv_rows[r_off])
+    m_out = _i32_to_f32(int(bv_rows[r_off + 2]))
+    s_out = _i32_to_f32(int(bv_rows[r_off + 3]))
+    a_ids: list[int] = []
+    a_q: list[float] = []
+    a_v: list[float] = []
+    seen: set[int] = set()
+    for c in range(16):
+      cid = int(cand_ids[c_off + c])
+      q = float(cand_probs[c_off + c])
+      if cid >= 0 and q > 0.0 and cid not in seen:
+        seen.add(cid)
+        a_ids.append(cid)
+        a_q.append(q)
+        a_v.append(_i32_to_f32(int(bv_rows[r_off + 4 + c])))
+    sq = sum(a_q)
+    if sq > 0.0:
+      inv_sq = 1.0 / sq
+      a_q = [q * inv_sq for q in a_q]
+    m_tot = m_out
+    for v in a_v:
+      if v > m_tot: m_tot = v
+    z_out = (s_out * math.exp(m_out - m_tot)) if s_out > 0.0 else 0.0
+    w_c = [math.exp(v - m_tot) for v in a_v]
+    z_tot = z_out + sum(w_c)
+    inv_z = (1.0 / z_tot) if z_tot > 0.0 else 0.0
+    p_c = [w * inv_z for w in w_c]
+    p_out = z_out * inv_z
+    rows.append((a_ids, p_c, p_out, a_q, out_tok))
+
+  # Forward acceptance ratios: p_0 = 1, p_{i+1} = min(p_i * P_i(X_i) / Q_i(X_i), 1)
+  p_acc = [0.0] * (g + 1)
+  p_acc[0] = 1.0
+  for i in range(g):
+    a_ids, p_c, _, a_q, _ = rows[i]
+    xi = int(walk[i + 1])
+    pi_val = 0.0
+    qi_val = 0.0
+    for cid, pc, qc in zip(a_ids, p_c, a_q):
+      if cid == xi:
+        pi_val, qi_val = pc, qc
+        break
+    if qi_val > 0.0 and p_acc[i] > 0.0:
+      ratio = p_acc[i] * pi_val / qi_val
+      p_acc[i + 1] = 1.0 if ratio >= 1.0 else ratio
+    else:
+      p_acc[i + 1] = 0.0
+
+  # Backward coupling: pick largest tau in 0..g
+  tau = 0
+  if _bv_u01(host_seed, g) < p_acc[g]:
+    tau = g
+  else:
+    for i in range(g - 1, -1, -1):
+      if i == 0:
+        tau = 0
+        break
+      _, p_c, p_out, a_q, _ = rows[i]
+      pi = p_acc[i]
+      r_sum = pi * p_out
+      for pc, qc in zip(p_c, a_q):
+        d = pi * pc - qc
+        if d > 0.0: r_sum += d
+      denom = r_sum + (1.0 - pi)
+      hi = (r_sum / denom) if denom > 0.0 else 0.0
+      if _bv_u01(host_seed, i) < hi:
+        tau = i
+        break
+
+  emitted: list[int] = []
+  for k in range(tau):
+    tok = int(walk[1 + k])
+    emitted.append(tok)
+    if (eos_ids is not None and tok in eos_ids) or len(emitted) >= max_emit:
+      return emitted
+
+  if tau == g:
+    emitted.append(int(bv_rows[g * 20]))
+    return emitted
+
+  # Sample residual Y ~ norm(max(p_tau * P_tau - Q_tau, 0))
+  a_ids, p_c, p_out, a_q, out_tok = rows[tau]
+  pi = p_acc[tau]
+  r_c: list[float] = []
+  r_sum = pi * p_out
+  for pc, qc in zip(p_c, a_q):
+    d = pi * pc - qc
+    if d > 0.0:
+      r_c.append(d)
+      r_sum += d
+    else:
+      r_c.append(0.0)
+  u_res = _bv_u01(host_seed, 16)
+  y_tok = out_tok
+  if r_sum > 0.0:
+    thresh = u_res * r_sum
+    acc_r = 0.0
+    for cid, rc in zip(a_ids, r_c):
+      if rc > 0.0:
+        acc_r += rc
+        if thresh < acc_r:
+          y_tok = cid
+          break
+  else:
+    # Degenerate float-rounding fallback: draw directly from exact P_tau
+    acc_p = 0.0
+    for cid, pc in zip(a_ids, p_c):
+      acc_p += pc
+      if u_res < acc_p:
+        y_tok = cid
+        break
+  emitted.append(y_tok)
+
+  # Target-law continuation draws whenever Y matches the next already-verified draft token
+  cur = tau + 1
+  while cur <= g and len(emitted) < max_emit:
+    if eos_ids is not None and emitted[-1] in eos_ids:
+      break
+    if emitted[-1] != int(walk[cur]):
+      break
+    if cur == g:
+      nxt = int(bv_rows[g * 20])
+    else:
+      ca_ids, cp_c, _, _, cout_tok = rows[cur]
+      u_c = _bv_u01(host_seed, 32 + cur)
+      acc_p = 0.0
+      nxt = cout_tok
+      for cid, pc in zip(ca_ids, cp_c):
+        acc_p += pc
+        if u_c < acc_p:
+          nxt = cid
+          break
+    emitted.append(nxt)
+    cur += 1
+  return emitted
 
 
 def _u64_to_i32_pair(v:int) -> tuple[int, int]:
@@ -204,7 +377,10 @@ class DFlash2Drafter:
     # Block draft states per batch size S in 1..max_batch
     self._draft_states: dict[int, tuple] = {}
     self.use_rejection_sampling: bool = bool(getenv("DFLASH2_REJECT", 1))
+    self.use_bv: bool = bool(getenv("DFLASH2_BV", 0)) and self.use_rejection_sampling
+    self._bv_nonce: int = 0
     self._last_cand_bufs: tuple[Tensor, Tensor] | None = None
+    self._last_host_cands: tuple[ctypes.Array, ctypes.Array] | None = None
     self.use_lookup: bool = bool(getenv("SPEC_LOOKUP", 0))
     self.lookup_min_n: int = max(2, int(getenv("SPEC_LOOKUP_MIN_N", 4)))
     self._lookup = PromptLookupManager(self.max_batch, min_n=self.lookup_min_n)
@@ -212,10 +388,12 @@ class DFlash2Drafter:
     self._lookup_h_cprobs = (ctypes.c_float * (self.max_batch * DFLASH_DEPTH * 16))()
     self.lookup_hits: int = 0
     self.lookup_queries: int = 0
-    self.adaptive_b1: bool = True
+    adapt_en = bool(getenv("DFLASH2_ADAPTIVE", 1))
+    self.adaptive_b1: bool = adapt_en
     self._last_chances_b1: list[float] | None = None
-    self.adaptive_b4: bool = True
+    self.adaptive_b4: bool = adapt_en
     self._last_chances_b: list[list[float]] | None = None
+    self.t_ver_counts: dict[int, int] = {2: 0, 4: 0, DFLASH_BLOCK: 0}
     self._step_ms_by_b: dict[int, dict[int, float]] = {
       1: {2: 32.9, 4: 42.1, 8: 54.6},
       2: {2: 47.5, 4: 60.2, 8: 77.5},
@@ -425,6 +603,8 @@ class DFlash2Drafter:
       h_keys = (ctypes.c_int32 * (S * 4))()
       h_walks = (ctypes.c_int32 * M)()
       h_chances = (ctypes.c_float * M)()
+      h_cids = (ctypes.c_int32 * (S * DFLASH_DEPTH * 16))()
+      h_cprobs = (ctypes.c_float * (S * DFLASH_DEPTH * 16))()
 
       target = self.target
       enw = target._token_embd_norm_w_f32
@@ -467,12 +647,14 @@ class DFlash2Drafter:
         walks, chances, c_ids, c_probs = cuda_dflash2_top16_select(
           logits, g, anchors_buf, self.pred_bf16, self.succ_bf16, keys_buf,
           vocab_size=head_v_real, cap=self.cap, walks_buf=walks_buf, chances_buf=chances_buf,
-          cand_ids_buf=cand_ids_buf, cand_probs_buf=cand_probs_buf, short_to_full=head_s2f)
+          cand_ids_buf=cand_ids_buf, cand_probs_buf=cand_probs_buf, short_to_full=head_s2f,
+          bv_ctx_chances=self.use_bv)
         Tensor.realize(walks, chances, c_ids, c_probs)
 
       dgraph = GenericCUDAGraph(dev, _jit_draft)
       st = (dgraph, ids_buf, bpos_buf, slot_meta_buf, anchors_buf, keys_buf, walks_buf, chances_buf,
-            cand_ids_buf, cand_probs_buf, h_ids, h_bpos, h_smeta, h_anc, h_keys, h_walks, h_chances)
+            cand_ids_buf, cand_probs_buf, h_ids, h_bpos, h_smeta, h_anc, h_keys, h_walks, h_chances,
+            h_cids, h_cprobs)
       self._draft_states[S] = st
     return st
 
@@ -481,7 +663,8 @@ class DFlash2Drafter:
     assert 1 <= len(slot_ids) <= self.max_batch
     S = len(slot_ids)
     (dgraph, ids_buf, bpos_buf, slot_meta_buf, anchors_buf, keys_buf, walks_buf, chances_buf,
-     cand_ids_buf, cand_probs_buf, h_ids, h_bpos, h_smeta, h_anc, h_keys, h_walks, h_chances) = self._ensure_draft_state(S)
+     cand_ids_buf, cand_probs_buf, h_ids, h_bpos, h_smeta, h_anc, h_keys, h_walks, h_chances,
+     h_cids, h_cprobs) = self._ensure_draft_state(S)
 
     for si, (slot, pend, anc, tp, sd) in enumerate(zip(slot_ids, pending_toks, anchors, temps, seeds)):
       assert self.ring_end[slot] == anc, f"DFlash2 context gap on slot {slot}: ring_end={self.ring_end[slot]} != anchor={anc}"
@@ -518,9 +701,14 @@ class DFlash2Drafter:
     check(cuda.cuMemcpyDtoHAsync_v2(ctypes.addressof(h_walks), walks_buf.uop.buffer._buf, M * 4, stream))
     if want_chances:
       check(cuda.cuMemcpyDtoHAsync_v2(ctypes.addressof(h_chances), chances_buf.uop.buffer._buf, M * 4, stream))
+    if self.use_bv:
+      c_bytes = S * DFLASH_DEPTH * 16 * 4
+      check(cuda.cuMemcpyDtoHAsync_v2(ctypes.addressof(h_cids), cand_ids_buf.uop.buffer._buf, c_bytes, stream))
+      check(cuda.cuMemcpyDtoHAsync_v2(ctypes.addressof(h_cprobs), cand_probs_buf.uop.buffer._buf, c_bytes, stream))
     check(cuda.cuStreamSynchronize(stream))
 
     self._last_cand_bufs = (cand_ids_buf, cand_probs_buf)
+    self._last_host_cands = (h_cids, h_cprobs) if self.use_bv else None
     if S == 1:
       self._last_chances_b1 = [float(h_chances[t]) for t in range(DFLASH_BLOCK)] if want_chances else None
       self._last_chances_b = None
@@ -535,6 +723,7 @@ class DFlash2Drafter:
   def _write_lookup_onehot(self, S:int, slot_hits:list[tuple[int, list[int]]]) -> tuple[Tensor, Tensor]:
     st = self._ensure_draft_state(S)
     cand_ids_buf, cand_probs_buf = st[8], st[9]
+    h_cids_st, h_cprobs_st = st[17], st[18]
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
     dev = Device[self.device]
@@ -554,11 +743,17 @@ class DFlash2Drafter:
         off = base + d * 16
         h_ids[off] = int(hit[d])
         h_pr[off] = 1.0
+        h_cids_st[off] = int(hit[d])
+        h_cprobs_st[off] = 1.0
         for c in range(1, 16):
           h_ids[off + c] = 0
           h_pr[off + c] = 0.0
+          h_cids_st[off + c] = 0
+          h_cprobs_st[off + c] = 0.0
       check(cuda.cuMemcpyHtoDAsync_v2(ids_base + si * slot_bytes, ctypes.addressof(h_ids) + si * slot_bytes, slot_bytes, stream))
       check(cuda.cuMemcpyHtoDAsync_v2(pr_base + si * slot_bytes, ctypes.addressof(h_pr) + si * slot_bytes, slot_bytes, stream))
+    if self.use_bv:
+      self._last_host_cands = (h_cids_st, h_cprobs_st)
     return cand_ids_buf, cand_probs_buf
 
   def speculative_step_slots(self, slot_ids:list[int], pending_toks:list[int], anchors:list[int],
@@ -580,6 +775,17 @@ class DFlash2Drafter:
       n_hit = sum(1 for h in hits if h is not None)
       self.lookup_hits += n_hit
       all_hit = (n_hit == B_cur)
+    use_bv = bool(self.use_bv and self.use_rejection_sampling)
+    if use_bv:
+      self._bv_nonce += 1
+      nc = self._bv_nonce
+      draft_seeds = [_bv_mix64(sd ^ 0xD4F1A542B10C73E1 ^ ((nc << 16) ^ anc)) for sd, anc in zip(seeds, anchors)]
+      verify_seeds = [_bv_mix64(sd ^ 0x9E3779B97F4A7C15 ^ ((nc << 16) ^ anc)) for sd, anc in zip(seeds, anchors)]
+      host_bv_seeds = [_bv_mix64(sd ^ 0xC6BC279692B5C323 ^ ((nc << 16) ^ anc)) for sd, anc in zip(seeds, anchors)]
+    else:
+      draft_seeds = seeds
+      verify_seeds = seeds
+      host_bv_seeds = seeds
     if all_hit and hits is not None:
       walks = [[int(pend)] + h for pend, h in zip(pending_toks, hits) if h is not None]
       if self.use_rejection_sampling:
@@ -587,7 +793,7 @@ class DFlash2Drafter:
       self._last_chances_b1 = [1.0] * DFLASH_BLOCK if is_b1 else None
       self._last_chances_b = [[1.0] * DFLASH_BLOCK for _ in range(B_cur)] if not is_b1 else None
     else:
-      walks = self.draft_blocks(slot_ids, pending_toks, anchors, temps, seeds)
+      walks = self.draft_blocks(slot_ids, pending_toks, anchors, temps, draft_seeds)
       if hits is not None:
         slot_hits = [(si, h) for si, h in enumerate(hits) if h is not None]
         if slot_hits:
@@ -623,14 +829,16 @@ class DFlash2Drafter:
           if j + 1 in total_ek:
             total_ek[j + 1] += ek
       t_ver = max((2, 4, DFLASH_BLOCK), key=lambda k: total_ek[k] / max(step_ms_map[k] + kv_ms, 1.0))
+    self.t_ver_counts[t_ver] = self.t_ver_counts.get(t_ver, 0) + 1
     walks_use = [w[:t_ver] for w in walks] if t_ver < DFLASH_BLOCK else walks
     if self.use_rejection_sampling and self._last_cand_bufs is not None:
       ci_src, cp_src = self._last_cand_bufs
     else:
       ci_src, cp_src = None, None
+    bv_active = bool(use_bv and ci_src is not None and cp_src is not None and self._last_host_cands is not None)
     target_outs, taps_buf = self.target.verify_step_slots(
-      slot_ids, walks_use, anchors, temps, seeds=seeds, t_ver=t_ver,
-      cand_ids_src=ci_src, cand_probs_src=cp_src)
+      slot_ids, walks_use, anchors, temps, seeds=verify_seeds, t_ver=t_ver,
+      cand_ids_src=ci_src, cand_probs_src=cp_src, bv=bv_active)
     t2 = time.perf_counter() if profile else 0.0
 
     emitted: list[list[int]] = []
@@ -638,24 +846,45 @@ class DFlash2Drafter:
     new_positions: list[int] = []
     n_keeps: list[int] = []
     max_acc = t_ver - 1
-    for i in range(B_cur):
-      w = walks_use[i]
-      tout = target_outs[i]
-      acc = 0
-      while acc < max_acc and tout[acc] == w[acc + 1]:
-        if eos_ids is not None and w[acc + 1] in eos_ids:
-          break
-        if max_emits is not None and acc + 1 >= max_emits[i]:
-          break
-        acc += 1
-      nk = acc + 1
-      bonus = tout[acc]
-      emitted.append(w[1:1 + acc] + [bonus])
-      new_pendings.append(bonus)
-      new_positions.append(anchors[i] + nk)
-      n_keeps.append(nk)
-      if self.use_lookup:
-        self._lookup.append_slot_tokens(slot_ids[i], [pending_toks[i]] + emitted[-1][:-1])
+    if bv_active and self._last_host_cands is not None:
+      h_cids, h_cprobs = self._last_host_cands
+      slot_cand_stride = DFLASH_DEPTH * 16
+      for i in range(B_cur):
+        c_off = i * slot_cand_stride
+        me = max_emits[i] if max_emits is not None else t_ver
+        em_i = block_verify_slot(
+          walk=walks_use[i], bv_rows=target_outs[i],
+          cand_ids=h_cids[c_off:c_off + max_acc * 16],
+          cand_probs=h_cprobs[c_off:c_off + max_acc * 16],
+          t_ver=t_ver, host_seed=host_bv_seeds[i],
+          eos_ids=eos_ids, max_emit=me)
+        nk = len(em_i)
+        bonus = em_i[-1]
+        emitted.append(em_i)
+        new_pendings.append(bonus)
+        new_positions.append(anchors[i] + nk)
+        n_keeps.append(nk)
+        if self.use_lookup:
+          self._lookup.append_slot_tokens(slot_ids[i], [pending_toks[i]] + em_i[:-1])
+    else:
+      for i in range(B_cur):
+        w = walks_use[i]
+        tout = target_outs[i]
+        acc = 0
+        while acc < max_acc and tout[acc] == w[acc + 1]:
+          if eos_ids is not None and w[acc + 1] in eos_ids:
+            break
+          if max_emits is not None and acc + 1 >= max_emits[i]:
+            break
+          acc += 1
+        nk = acc + 1
+        bonus = tout[acc]
+        emitted.append(w[1:1 + acc] + [bonus])
+        new_pendings.append(bonus)
+        new_positions.append(anchors[i] + nk)
+        n_keeps.append(nk)
+        if self.use_lookup:
+          self._lookup.append_slot_tokens(slot_ids[i], [pending_toks[i]] + emitted[-1][:-1])
 
     self.target.rewind_conv_states(slot_ids, n_keeps, t_ver=t_ver)
     if profile: dev.synchronize()
@@ -731,7 +960,7 @@ class DFlash2Drafter:
           blks = [[100 + s * 31 + t * 7 for t in range(t_v)] for s in bs]
           _, taps_b = self.target.verify_step_slots(
             bs, blks, [1] * b_sz, [1.0] * b_sz, seeds=[0] * b_sz, t_ver=t_v,
-            cand_ids_src=ci_src, cand_probs_src=cp_src)
+            cand_ids_src=ci_src, cand_probs_src=cp_src, bv=self.use_bv)
           if b_sz >= 2:
             self.ingest_taps_batch(bs, taps_b, [1] * b_sz, [1] * b_sz)
         v_samples: list[float] = []
@@ -741,7 +970,7 @@ class DFlash2Drafter:
           t_v0 = time.perf_counter()
           _, taps_b = self.target.verify_step_slots(
             bs, blks, [1] * b_sz, [1.0] * b_sz, seeds=[0] * b_sz, t_ver=t_v,
-            cand_ids_src=ci_src, cand_probs_src=cp_src)
+            cand_ids_src=ci_src, cand_probs_src=cp_src, bv=self.use_bv)
           self.target.rewind_conv_states(bs, [1] * b_sz, t_ver=t_v)
           if b_sz == 1: self.ingest_taps(0, taps_b, 1, 1, src_batch_idx=0)
           else: self.ingest_taps_batch(bs, taps_b, [1] * b_sz, [1] * b_sz)
