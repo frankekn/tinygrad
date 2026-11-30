@@ -8728,6 +8728,143 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
 }}
 """
 
+_DENSE_FP8_MXFP8_128x128_BODY = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const uint4* __restrict__ w_u4,
+    const float* __restrict__ row_scale,
+    const uint4* __restrict__ x_q_u4,
+    const unsigned short* __restrict__ x_sc_u16{pb_param}) {{
+  constexpr int M = {M};
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int X_U4 = I / 16;
+  constexpr int W_U4 = I / 16;
+  constexpr int NB = I / 64;
+  constexpr int QKV_MODE = {qkv_mode};
+  constexpr int K_OFF = {k_off};
+  constexpr int V_OFF = {v_off};
+  constexpr int G_OFF = {g_off};
+  constexpr int X_STRIDE = QKV_MODE ? 3 : 1;
+
+  constexpr int GN_TILES = (O + 127) / 128;
+  constexpr int GM_TILES = (M + 127) / 128;
+  constexpr int SWZ_N = 4;
+  int linear_id = blockIdx.y * GN_TILES + blockIdx.x;
+  int tiles_per_grp = SWZ_N * GM_TILES;
+  int grp = linear_id / tiles_per_grp;
+  int rem = linear_id - grp * tiles_per_grp;
+  int grp_n = (GN_TILES - grp * SWZ_N < SWZ_N) ? (GN_TILES - grp * SWZ_N) : SWZ_N;
+  int n0 = (grp * SWZ_N + (rem % grp_n)) * 128;
+  int m0 = (rem / grp_n) * 128;
+  int m_eff = {m_eff_expr};
+  if (m0 >= m_eff) return;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int wm = warp >> 1;  // 0..3 (32 M-rows per warp -> 128 rows/CTA)
+  int wn = warp & 1;   // 0..1 (64 N-cols per warp -> 128 cols/CTA)
+  int gq = lane >> 2;
+  int lt = lane & 3;
+  int src_idx = QKV_MODE ? ((n0 >= K_OFF && n0 < V_OFF) ? 1 : ((n0 >= V_OFF && n0 < G_OFF) ? 2 : 0)) : 0;
+
+  __shared__ __align__(16) unsigned char sh_x[128][80];
+  __shared__ __align__(16) unsigned char sh_xsc[128][4];
+  __shared__ __align__(16) unsigned char sh_w[128][80];
+
+  float d[2][8][4];
+  #pragma unroll
+  for (int mi = 0; mi < 2; mi++)
+    #pragma unroll
+    for (int ni = 0; ni < 8; ni++) d[mi][ni][0] = d[mi][ni][1] = d[mi][ni][2] = d[mi][ni][3] = 0.0f;
+
+  int xm = tid >> 2;   // 0..63
+  int xk4 = tid & 3;   // 0..3
+  int gm_a = m0 + xm;
+  int gm_b = m0 + 64 + xm;
+  int gn_a = n0 + xm;
+  int gn_b = n0 + 64 + xm;
+  unsigned long long x_row_a = (gm_a < m_eff) ? ((unsigned long long)gm_a * X_STRIDE + src_idx) : 0ULL;
+  unsigned long long x_row_b = (gm_b < m_eff) ? ((unsigned long long)gm_b * X_STRIDE + src_idx) : 0ULL;
+
+  uint4 xr0 = (gm_a < m_eff) ? x_q_u4[x_row_a * X_U4 + xk4] : make_uint4(0u, 0u, 0u, 0u);
+  uint4 xr1 = (gm_b < m_eff) ? x_q_u4[x_row_b * X_U4 + xk4] : make_uint4(0u, 0u, 0u, 0u);
+  unsigned short xsc0 = (xk4 == 0 && gm_a < m_eff) ? x_sc_u16[x_row_a * NB] : 0x7F7Fu;
+  unsigned short xsc1 = (xk4 == 0 && gm_b < m_eff) ? x_sc_u16[x_row_b * NB] : 0x7F7Fu;
+  uint4 wr0 = (gn_a < O) ? w_u4[(unsigned long long)gn_a * W_U4 + xk4] : make_uint4(0u, 0u, 0u, 0u);
+  uint4 wr1 = (gn_b < O) ? w_u4[(unsigned long long)gn_b * W_U4 + xk4] : make_uint4(0u, 0u, 0u, 0u);
+
+  for (int blk = 0; blk < NB; blk++) {{
+    *reinterpret_cast<uint4*>(&sh_x[xm][xk4 * 16]) = xr0;
+    *reinterpret_cast<uint4*>(&sh_x[64 + xm][xk4 * 16]) = xr1;
+    if (xk4 == 0) {{
+      sh_xsc[xm][0] = static_cast<unsigned char>(xsc0 & 0xFFu);
+      sh_xsc[xm][1] = static_cast<unsigned char>(xsc0 >> 8);
+      sh_xsc[64 + xm][0] = static_cast<unsigned char>(xsc1 & 0xFFu);
+      sh_xsc[64 + xm][1] = static_cast<unsigned char>(xsc1 >> 8);
+    }}
+    *reinterpret_cast<uint4*>(&sh_w[xm][xk4 * 16]) = wr0;
+    *reinterpret_cast<uint4*>(&sh_w[64 + xm][xk4 * 16]) = wr1;
+    __syncthreads();
+
+    int nb1 = blk + 1;
+    if (nb1 < NB) {{
+      if (gm_a < m_eff) {{
+        xr0 = x_q_u4[x_row_a * X_U4 + nb1 * 4 + xk4];
+        if (xk4 == 0) xsc0 = x_sc_u16[x_row_a * NB + nb1];
+      }}
+      if (gm_b < m_eff) {{
+        xr1 = x_q_u4[x_row_b * X_U4 + nb1 * 4 + xk4];
+        if (xk4 == 0) xsc1 = x_sc_u16[x_row_b * NB + nb1];
+      }}
+      if (gn_a < O) wr0 = w_u4[(unsigned long long)gn_a * W_U4 + nb1 * 4 + xk4];
+      if (gn_b < O) wr1 = w_u4[(unsigned long long)gn_b * W_U4 + nb1 * 4 + xk4];
+    }}
+
+    int r0 = wm * 32;
+    int r1 = r0 + 16;
+    #pragma unroll
+    for (int k32 = 0; k32 < 2; k32++) {{
+      unsigned int a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+      mxfp8_ldmatrix_x4(a0_0, a1_0, a2_0, a3_0, &sh_x[r0 + (lane & 15)][k32 * 32 + ((lane >> 4) * 16)]);
+      mxfp8_ldmatrix_x4(a0_1, a1_1, a2_1, a3_1, &sh_x[r1 + (lane & 15)][k32 * 32 + ((lane >> 4) * 16)]);
+      unsigned int sfa0 = (lane & 1) ? sh_xsc[r0 + gq + 8][k32] : sh_xsc[r0 + gq][k32];
+      unsigned int sfa1 = (lane & 1) ? sh_xsc[r1 + gq + 8][k32] : sh_xsc[r1 + gq][k32];
+      #pragma unroll
+      for (int ni = 0; ni < 8; ni++) {{
+        unsigned int b0, b1;
+        mxfp8_ldmatrix_x2(b0, b1, &sh_w[wn * 64 + ni * 8 + (lane & 7)][k32 * 32 + (((lane >> 3) & 1) * 16)]);
+        tc_mma_m16n8k32_mxfp8(d[0][ni], a0_0, a1_0, a2_0, a3_0, b0, b1, sfa0, 127u);
+        tc_mma_m16n8k32_mxfp8(d[1][ni], a0_1, a1_1, a2_1, a3_1, b0, b1, sfa1, 127u);
+      }}
+    }}
+    if (nb1 < NB) __syncthreads();
+  }}
+
+  #pragma unroll
+  for (int mi = 0; mi < 2; mi++) {{
+    int gm0 = m0 + wm * 32 + mi * 16 + gq;
+    int gm1 = gm0 + 8;
+    #pragma unroll
+    for (int ni = 0; ni < 8; ni++) {{
+      int col = n0 + wn * 64 + ni * 8 + 2 * lt;
+      float sc0 = (col < O) ? row_scale[col] : 0.f;
+      float sc1 = (col + 1 < O) ? row_scale[col + 1] : 0.f;
+      if (gm0 < m_eff) {{
+        if (col < O) out[(unsigned long long)gm0 * O + col] = d[mi][ni][0] * sc0;
+        if (col + 1 < O) out[(unsigned long long)gm0 * O + col + 1] = d[mi][ni][1] * sc1;
+      }}
+      if (gm1 < m_eff) {{
+        if (col < O) out[(unsigned long long)gm1 * O + col] = d[mi][ni][2] * sc0;
+        if (col + 1 < O) out[(unsigned long long)gm1 * O + col + 1] = d[mi][ni][3] * sc1;
+      }}
+    }}
+  }}
+}}
+"""
+
+
 _DENSE_FP8_GEMM_TC_PIPE_BODY = """
 #include <cuda_fp8.h>
 extern "C" __global__ void __launch_bounds__({threads}) {name}(
@@ -9421,12 +9558,15 @@ def cuda_dense_fp8_gemm_tc(w_fp8:Tensor, row_scale:Tensor, x:Tensor, M:int, O:in
   use_n128 = (O >= 128 and (not qkv_mode or (k_off % 128 == 0 and v_off % 128 == 0 and g_off % 128 == 0)))
   if M >= 128 and use_n128 and I % 64 == 0 and O % 16 == 0 and _supports_hw_fp4(dev):
     x_q, x_sc = cuda_quant_mxfp8(x, pos_buf=pos_buf, rows_per_tok=(3 if qkv_mode else 1))
-    name = f"cuda_dense_fp8_mxfp8_{M}_{O}_{I}_64x128_{int(has_pb)}_{int(qkv_mode)}"
-    src = _MXFP8_TC_MMA_HELPER + _DENSE_FP8_MXFP8_64x128_BODY.format(
+    use_m128 = (M >= 512)
+    tile_lbl = "128x128" if use_m128 else "64x128"
+    body_tmpl = _DENSE_FP8_MXFP8_128x128_BODY if use_m128 else _DENSE_FP8_MXFP8_64x128_BODY
+    name = f"cuda_dense_fp8_mxfp8_{M}_{O}_{I}_{tile_lbl}_{int(has_pb)}_{int(qkv_mode)}"
+    src = _MXFP8_TC_MMA_HELPER + body_tmpl.format(
       name=name, M=M, O=O, I=I, qkv_mode=int(qkv_mode),
       k_off=k_off, v_off=v_off, g_off=g_off, pb_param=pb_param, m_eff_expr=m_eff_expr)
     lib = _compile_cuda_fp4(dev, name, src)
-    g0, g1 = ceildiv(O, 128), ceildiv(M, 64)
+    g0, g1 = ceildiv(O, 128), ceildiv(M, 128 if use_m128 else 64)
     est = Estimates(ops=M * O * I * 2, mem=O * I + O * 4 + M * (3 if qkv_mode else 1) * I + M * O * 4)
     out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
 
