@@ -381,6 +381,20 @@ class PrefixCachePool:
   def stats(self) -> tuple[int, int]:
     return len(self.checkpoints), self.alloc_bytes
 
+  def warmup(self) -> None:
+    if self.max_bytes <= 0: return
+    self.model._ensure_snap_desc()
+    if self.model.swa_ckpt_bytes <= 0: return
+    protected: set[int] = set()
+    swa = self._acquire_swa(protected)
+    kv = self._acquire_kv(protected) if self.model.full_kv_block_bytes > 0 else None
+    df = self._acquire_df(protected) if self.drafter is not None else None
+    if swa is not None:
+      self.model.save_checkpoint(0, swa, [(0, 1, kv)] if kv is not None else [], swa_pos=1)
+      self.free_swa.append(swa)
+    if kv is not None: self.free_kv.append(kv)
+    if df is not None: self.free_df.append(df)
+
 class Handler(VizHandler):
   server: LLMServer
   def log_request(self, code='-', size='-'): pass
@@ -609,8 +623,10 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     s.req = None
     s.last_used = et
 
-  def _serve_batched_loop(self):
-    pool = PrefixCachePool(self.model, int(self.prefix_cache_gb * (1024 ** 3)), drafter=self.drafter) if self.prefix_cache_gb > 0 else None
+  def _serve_batched_loop(self, pool:PrefixCachePool|None=None):
+    if pool is None and self.prefix_cache_gb > 0:
+      pool = PrefixCachePool(self.model, int(self.prefix_cache_gb * (1024 ** 3)), drafter=self.drafter)
+      pool.warmup()
     slots = [SlotState(i, snap=None if pool is not None else self.model.alloc_slot_snapshot()) for i in range(self.model.max_batch)]
     pending: collections.deque[Request] = collections.deque()
     shutdown = False
@@ -655,6 +671,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         cuts: list[int] = []
         mode_str = "cold"
         on_taps = None
+        first_emitted = False
         try:
           if pool is not None:
             if restore_cp is not None:
@@ -685,6 +702,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             pf_dt = time.perf_counter() - t_pf0
             s.cached_tokens = list(req.ids)
             s.pos = L
+            if not self.tok.is_end(first_tok):
+              req.out.put(first_tok)
+              first_emitted = True
             save_end = (L <= 16384 or bool(pending) or restore_cp is not None)
             if save_end and (restore_cp is not None or reusable == 0 or uncached >= 128):
               pool.save(s.slot_id, req.ids, parent_cp=cur_parent[0])
@@ -708,6 +728,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             pf_dt = time.perf_counter() - t_pf0
             s.cached_tokens = list(req.ids)
             s.pos = L
+            if not self.tok.is_end(first_tok):
+              req.out.put(first_tok)
+              first_emitted = True
             if s.snap is not None:
               self.model.snapshot_slot(s.slot_id, s.snap)
               s.snap_tokens = list(req.ids)
@@ -739,15 +762,15 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           s.n_gen = 0
           self._finish_slot(s, reason="stop", finished=True)
         elif req.max_tokens is not None and req.max_tokens <= 1:
-          req.out.put(first_tok)
+          if not first_emitted: req.out.put(first_tok)
           s.n_gen = 1
           self._finish_slot(s, reason="length", finished=True)
         elif s.pos >= self.model.max_context - 1:
-          req.out.put(first_tok)
+          if not first_emitted: req.out.put(first_tok)
           s.n_gen = 1
           self._finish_slot(s, reason="length", finished=True)
         else:
-          req.out.put(first_tok)
+          if not first_emitted: req.out.put(first_tok)
           s.next_tok = first_tok
           s.n_gen = 1
           active.append(s)
@@ -865,10 +888,15 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           s.n_gen += 1
 
   def serve_forever(self, poll_interval:float=0.5):
+    batched = getattr(self.model, "_pos_buf", None) is not None and (getattr(self.model, "max_batch", 1) > 1 or self.drafter is not None)
+    pool: PrefixCachePool | None = None
+    if batched and self.prefix_cache_gb > 0:
+      pool = PrefixCachePool(self.model, int(self.prefix_cache_gb * (1024 ** 3)), drafter=self.drafter)
+      pool.warmup()
     # inference runs on the caller's thread: BEAM with PARALLEL=0 uses SIGALRM, which only works on the main thread
     threading.Thread(target=super().serve_forever, args=(poll_interval,), daemon=True, name="HTTPServer").start()
-    if getattr(self.model, "_pos_buf", None) is not None and (getattr(self.model, "max_batch", 1) > 1 or self.drafter is not None):
-      self._serve_batched_loop()
+    if batched:
+      self._serve_batched_loop(pool=pool)
       return
     while (req := self.waiting.get()) is not None:
       try:
