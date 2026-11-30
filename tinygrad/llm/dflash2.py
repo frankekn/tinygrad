@@ -9,6 +9,7 @@ from tinygrad.llm.cuda_kernels import (
   cuda_dflash2_ctx_kv_batch, cuda_dflash2_attn, cuda_dflash2_top16_select, cuda_write_i32_buf,
   cuda_read_i32_buf, cuda_read_f32_buf, GenericCUDAGraph,
 )
+from tinygrad.llm.lookup import PromptLookupManager
 
 MASK_TOKEN_ID = 200056
 DFLASH_BLOCK = 8
@@ -197,6 +198,13 @@ class DFlash2Drafter:
     self._draft_states: dict[int, tuple] = {}
     self.use_rejection_sampling: bool = bool(getenv("DFLASH2_REJECT", 1))
     self._last_cand_bufs: tuple[Tensor, Tensor] | None = None
+    self.use_lookup: bool = bool(getenv("SPEC_LOOKUP", 0))
+    self.lookup_min_n: int = max(2, int(getenv("SPEC_LOOKUP_MIN_N", 4)))
+    self._lookup = PromptLookupManager(self.max_batch, min_n=self.lookup_min_n)
+    self._lookup_h_cids = (ctypes.c_int32 * (self.max_batch * DFLASH_DEPTH * 16))()
+    self._lookup_h_cprobs = (ctypes.c_float * (self.max_batch * DFLASH_DEPTH * 16))()
+    self.lookup_hits: int = 0
+    self.lookup_queries: int = 0
     self.adaptive_b1: bool = True
     self._last_chances_b1: list[float] | None = None
     self.adaptive_b4: bool = True
@@ -216,8 +224,11 @@ class DFlash2Drafter:
   def reset_slot(self, slot_id:int) -> None:
     self.ring_from[slot_id] = 0
     self.ring_end[slot_id] = 0
+    self._lookup.reset_slot(slot_id)
 
   def make_prefill_on_taps(self, slot_id:int, prompt_ids:list[int], cut_points:list[int]|None=None):
+    if self.use_lookup:
+      self._lookup.set_slot_tokens(slot_id, prompt_ids)
     return lambda tb, sp, nt, _s=slot_id: self.ingest_taps(_s, tb, sp, nt, src_batch_idx=0)
 
   @property
@@ -514,6 +525,35 @@ class DFlash2Drafter:
       self._last_chances_b = None
     return [[int(h_walks[si * DFLASH_BLOCK + t]) for t in range(DFLASH_BLOCK)] for si in range(S)]
 
+  def _write_lookup_onehot(self, S:int, slot_hits:list[tuple[int, list[int]]]) -> tuple[Tensor, Tensor]:
+    st = self._ensure_draft_state(S)
+    cand_ids_buf, cand_probs_buf = st[8], st[9]
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+    dev = Device[self.device]
+    stream = dev.streams[0]
+    check(cuda.cuCtxSetCurrent(dev.context))
+    def _ptr(t:Tensor) -> int:
+      p = t.uop.buffer._buf
+      return int(p.value) if hasattr(p, 'value') else int(p)
+    ids_base = _ptr(cand_ids_buf)
+    pr_base = _ptr(cand_probs_buf)
+    slot_elems = DFLASH_DEPTH * 16
+    slot_bytes = slot_elems * 4
+    h_ids, h_pr = self._lookup_h_cids, self._lookup_h_cprobs
+    for si, hit in slot_hits:
+      base = si * slot_elems
+      for d in range(DFLASH_DEPTH):
+        off = base + d * 16
+        h_ids[off] = int(hit[d])
+        h_pr[off] = 1.0
+        for c in range(1, 16):
+          h_ids[off + c] = 0
+          h_pr[off + c] = 0.0
+      check(cuda.cuMemcpyHtoDAsync_v2(ids_base + si * slot_bytes, ctypes.addressof(h_ids) + si * slot_bytes, slot_bytes, stream))
+      check(cuda.cuMemcpyHtoDAsync_v2(pr_base + si * slot_bytes, ctypes.addressof(h_pr) + si * slot_bytes, slot_bytes, stream))
+    return cand_ids_buf, cand_probs_buf
+
   def speculative_step_slots(self, slot_ids:list[int], pending_toks:list[int], anchors:list[int],
                              temps:list[float], seeds:list[int],
                              profile:bool=False,
@@ -525,7 +565,31 @@ class DFlash2Drafter:
     want_adapt = (self.adaptive_b1 if is_b1 else self.adaptive_b4)
     t_s0 = time.perf_counter() if (profile or want_adapt) else 0.0
     t0 = t_s0
-    walks = self.draft_blocks(slot_ids, pending_toks, anchors, temps, seeds)
+    hits: list[list[int]|None] | None = None
+    all_hit = False
+    if self.use_lookup:
+      hits = [self._lookup.query(slot, pend, draft_len=DFLASH_DEPTH) for slot, pend in zip(slot_ids, pending_toks)]
+      self.lookup_queries += B_cur
+      n_hit = sum(1 for h in hits if h is not None)
+      self.lookup_hits += n_hit
+      all_hit = (n_hit == B_cur)
+    if all_hit and hits is not None:
+      walks = [[int(pend)] + h for pend, h in zip(pending_toks, hits) if h is not None]
+      if self.use_rejection_sampling:
+        self._last_cand_bufs = self._write_lookup_onehot(B_cur, [(si, h) for si, h in enumerate(hits) if h is not None])
+      self._last_chances_b1 = [1.0] * DFLASH_BLOCK if is_b1 else None
+      self._last_chances_b = [[1.0] * DFLASH_BLOCK for _ in range(B_cur)] if not is_b1 else None
+    else:
+      walks = self.draft_blocks(slot_ids, pending_toks, anchors, temps, seeds)
+      if hits is not None:
+        slot_hits = [(si, h) for si, h in enumerate(hits) if h is not None]
+        if slot_hits:
+          for si, h in slot_hits:
+            walks[si] = [int(pending_toks[si])] + h
+            if self._last_chances_b is not None:
+              self._last_chances_b[si] = [1.0] * DFLASH_BLOCK
+          if self.use_rejection_sampling:
+            self._last_cand_bufs = self._write_lookup_onehot(B_cur, slot_hits)
     t1 = time.perf_counter() if profile else 0.0
     t_ver = DFLASH_BLOCK
     kv_ms = max(anchors) * (0.00012 * B_cur)
@@ -583,6 +647,8 @@ class DFlash2Drafter:
       new_pendings.append(bonus)
       new_positions.append(anchors[i] + nk)
       n_keeps.append(nk)
+      if self.use_lookup:
+        self._lookup.append_slot_tokens(slot_ids[i], [pending_toks[i]] + emitted[-1][:-1])
 
     self.target.rewind_conv_states(slot_ids, n_keeps, t_ver=t_ver)
     if profile: dev.synchronize()
@@ -593,7 +659,7 @@ class DFlash2Drafter:
       self.ingest_taps_batch(slot_ids, taps_buf, anchors, n_keeps)
     if profile: dev.synchronize()
     t4 = time.perf_counter() if (profile or want_adapt) else 0.0
-    if want_adapt and max(anchors) < 4096:
+    if want_adapt and not all_hit and max(anchors) < 4096:
       dt_base = (t4 - t_s0) * 1e3 - kv_ms
       if 10.0 <= dt_base <= 250.0:
         step_ms_map[t_ver] = 0.85 * step_ms_map[t_ver] + 0.15 * dt_base
