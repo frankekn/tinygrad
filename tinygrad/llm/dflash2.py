@@ -1,5 +1,5 @@
 from __future__ import annotations
-import ctypes, json, pathlib, struct, time
+import ctypes, json, os, pathlib, struct, time
 from dataclasses import dataclass
 from tinygrad import Tensor, TinyJit, Device, dtypes, nn
 from tinygrad.helpers import getenv
@@ -139,6 +139,31 @@ class DFlash2Drafter:
     self.pred_bf16 = st["candidate_selector.predecessor_codebook"].to(dev)[:self.vocab_size].cast(dtypes.bfloat16).contiguous().realize()
     self.succ_bf16 = st["candidate_selector.successor_codebook"].to(dev)[:self.vocab_size].cast(dtypes.bfloat16).contiguous().realize()
     del st
+
+    # Optional lossless compact draft LM head (DFLASH_SHORT_VOCAB=<path.npy>)
+    self._short_to_full: Tensor | None = None
+    self._short_out_fp8_w: Tensor | None = None
+    self._short_out_fp8_s: Tensor | None = None
+    self._short_v: int = 0
+    self._short_v_pad: int = 0
+    sv_env = os.environ.get("DFLASH_SHORT_VOCAB", "").strip()
+    if sv_env and sv_env != "0" and target.output.fp8_weight is not None and target.output.fp8_scale is not None:
+      import numpy as np
+      sv_np = np.load(sv_env).astype(np.int32)
+      assert sv_np.ndim == 1 and len(sv_np) > 0 and int(sv_np.max()) < self.vocab_size
+      V_s = int(len(sv_np))
+      V_sp = ((V_s + 127) // 128) * 128
+      w_full = target.output.fp8_weight.numpy()
+      s_full = target.output.fp8_scale.numpy()
+      w_sub = np.zeros((V_sp, self.hidden_size), dtype=w_full.dtype)
+      s_sub = np.zeros((V_sp,), dtype=s_full.dtype)
+      w_sub[:V_s] = w_full[sv_np]
+      s_sub[:V_s] = s_full[sv_np]
+      self._short_out_fp8_w = Tensor(w_sub, device=dev).realize()
+      self._short_out_fp8_s = Tensor(s_sub, device=dev).realize()
+      self._short_to_full = Tensor(sv_np, dtype=dtypes.int32, device=dev).realize()
+      self._short_v = V_s
+      self._short_v_pad = V_sp
 
     # Per-slot context KV ring: (max_batch, 5, 2, 2048, 8, 128) bf16 = 41.94 MB/slot
     self.ring_bf16 = Tensor.zeros(self.max_batch, 5, 2, DFLASH_WIN, 8, 128, dtype=dtypes.bfloat16, device=dev).realize()
@@ -385,8 +410,12 @@ class DFlash2Drafter:
 
       target = self.target
       enw = target._token_embd_norm_w_f32
-      out_fp8_w = target.output.fp8_weight
-      out_fp8_s = target.output.fp8_scale
+      if self._short_to_full is not None and self._short_out_fp8_w is not None and self._short_out_fp8_s is not None:
+        out_fp8_w, out_fp8_s = self._short_out_fp8_w, self._short_out_fp8_s
+        head_v_pad, head_v_real, head_s2f = self._short_v_pad, self._short_v, self._short_to_full
+      else:
+        out_fp8_w, out_fp8_s = target.output.fp8_weight, target.output.fp8_scale
+        head_v_pad, head_v_real, head_s2f = self.v_pad, self.vocab_size, None
 
       @TinyJit
       def _jit_draft():
@@ -413,14 +442,14 @@ class DFlash2Drafter:
         y = cuda_rmsnorm(x, self.norm, self.eps)
         y_draft = y.reshape(S, DFLASH_BLOCK, self.hidden_size)[:, 1:, :].contiguous().reshape(M_draft, self.hidden_size)
         if out_fp8_w is not None and out_fp8_s is not None:
-          logits = self._fp8_mm(out_fp8_w, out_fp8_s, y_draft, M_draft, self.v_pad, self.hidden_size)
+          logits = self._fp8_mm(out_fp8_w, out_fp8_s, y_draft, M_draft, head_v_pad, self.hidden_size)
         else:
           logits = target.output(y_draft).float()
         g = self._fp8_mm(self.hproj_fp8, self.hproj_scale, y_draft, M_draft, self.rank, self.hidden_size)
         walks, chances, c_ids, c_probs = cuda_dflash2_top16_select(
           logits, g, anchors_buf, self.pred_bf16, self.succ_bf16, keys_buf,
-          vocab_size=self.vocab_size, cap=self.cap, walks_buf=walks_buf, chances_buf=chances_buf,
-          cand_ids_buf=cand_ids_buf, cand_probs_buf=cand_probs_buf)
+          vocab_size=head_v_real, cap=self.cap, walks_buf=walks_buf, chances_buf=chances_buf,
+          cand_ids_buf=cand_ids_buf, cand_probs_buf=cand_probs_buf, short_to_full=head_s2f)
         Tensor.realize(walks, chances, c_ids, c_probs)
 
       dgraph = GenericCUDAGraph(dev, _jit_draft)

@@ -13161,7 +13161,7 @@ _DFLASH2_TOP16_MERGE_TMPL = _DFLASH2_TOP16_HELPER + """
 extern "C" __global__ void __launch_bounds__(256) {name}(
     int* __restrict__ cand,
     const float* __restrict__ pv,
-    const int* __restrict__ pi) {{
+    const int* __restrict__ pi{s2f_param}) {{
   constexpr int CHUNKS = {chunks};
   constexpr int TOP = 16;
   constexpr int N = CHUNKS * TOP;
@@ -13179,7 +13179,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   __syncthreads();
   for (int t = 0; t < TOP; ++t) df2_take_best(sv, si, N, rv, ri, ov + t, oi + t);
   if (threadIdx.x < TOP) {{
-    cand[(unsigned long long)r * 2 * TOP + threadIdx.x] = oi[threadIdx.x];
+    cand[(unsigned long long)r * 2 * TOP + threadIdx.x] = {id_map_expr};
     cand[(unsigned long long)r * 2 * TOP + TOP + threadIdx.x] = __float_as_int(ov[threadIdx.x]);
   }}
 }}
@@ -13303,7 +13303,8 @@ def cuda_dflash2_top16_select(logits_f32:Tensor, g_f32:Tensor, anchors_i32:Tenso
                               pred_bf16:Tensor, succ_bf16:Tensor, keys_i32:Tensor,
                               vocab_size:int=200058, cap:float=30.0,
                               walks_buf:Tensor|None=None, chances_buf:Tensor|None=None,
-                              cand_ids_buf:Tensor|None=None, cand_probs_buf:Tensor|None=None):
+                              cand_ids_buf:Tensor|None=None, cand_probs_buf:Tensor|None=None,
+                              short_to_full:Tensor|None=None):
   R, v_pad = int(logits_f32.shape[0]), int(logits_f32.shape[1])
   assert R % 7 == 0 and int(g_f32.shape[0]) == R and int(g_f32.shape[1]) == 256
   S = R // 7
@@ -13329,19 +13330,23 @@ def cuda_dflash2_top16_select(logits_f32:Tensor, g_f32:Tensor, anchors_i32:Tenso
 
   res_p = pv.custom_kernel(pi, lg_c, fxn=fxn_p)
 
-  name_m = f"cuda_dflash2_top16_merge_{chunks}"
-  src_m = _DFLASH2_TOP16_MERGE_TMPL.format(name=name_m, chunks=chunks)
+  has_s2f = short_to_full is not None
+  name_m = f"cuda_dflash2_top16_merge_{chunks}" + ("_s2f" if has_s2f else "")
+  s2f_param = ",\n    const int* __restrict__ short_to_full" if has_s2f else ""
+  id_map_expr = "short_to_full[oi[threadIdx.x]]" if has_s2f else "oi[threadIdx.x]"
+  src_m = _DFLASH2_TOP16_MERGE_TMPL.format(name=name_m, chunks=chunks, s2f_param=s2f_param, id_map_expr=id_map_expr)
   lib_m = _compile_cuda(dev, name_m, src_m)
   est_m = Estimates(ops=R * chunks * 256, mem=R * chunks * 16 * 8)
   cand = Tensor.empty((R, 32), dtype=dtypes.int32, device=dev)
+  extra_m: list[Tensor] = [_as_contig(short_to_full, dtypes.int32)] if has_s2f and short_to_full is not None else []
 
-  def fxn_m(cu:UOp, pvu:UOp, piu:UOp) -> UOp:
+  def fxn_m(*uops:UOp) -> UOp:
     lidx = UOp.special(256, "lidx0")
     gidx0 = UOp.special(R, "gidx0")
-    sink = UOp.sink(cu.base, pvu.base, piu.base, lidx, gidx0, arg=KernelInfo(name=name_m, estimates=est_m))
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name_m, estimates=est_m))
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_m), UOp(Ops.BINARY, arg=lib_m)))
 
-  cand_out = cand.custom_kernel(res_p[0], res_p[1], fxn=fxn_m)[0]
+  cand_out = cand.custom_kernel(res_p[0], res_p[1], *extra_m, fxn=fxn_m)[0]
 
   out_cand = int(cand_ids_buf is not None and cand_probs_buf is not None)
   name_s = f"cuda_dflash2_select_{int(cap * 10)}" + ("_c1" if out_cand else "")
