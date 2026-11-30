@@ -141,30 +141,37 @@ class DFlash2Drafter:
     self.succ_bf16 = st["candidate_selector.successor_codebook"].to(dev)[:self.vocab_size].cast(dtypes.bfloat16).contiguous().realize()
     del st
 
-    # Optional lossless compact draft LM head (DFLASH_SHORT_VOCAB=<path.npy>)
+    # Compact draft LM head: explicit DFLASH_SHORT_VOCAB=<path.npy> or built-in Inkling-2-Mini 64K hot vocab (DFLASH_HOTVOCAB=1)
     self._short_to_full: Tensor | None = None
     self._short_out_fp8_w: Tensor | None = None
     self._short_out_fp8_s: Tensor | None = None
     self._short_v: int = 0
     self._short_v_pad: int = 0
     sv_env = os.environ.get("DFLASH_SHORT_VOCAB", "").strip()
-    if sv_env and sv_env != "0" and target.output.fp8_weight is not None and target.output.fp8_scale is not None:
-      import numpy as np
-      sv_np = np.load(sv_env).astype(np.int32)
-      assert sv_np.ndim == 1 and len(sv_np) > 0 and int(sv_np.max()) < self.vocab_size
-      V_s = int(len(sv_np))
-      V_sp = ((V_s + 127) // 128) * 128
-      w_full = target.output.fp8_weight.numpy()
-      s_full = target.output.fp8_scale.numpy()
-      w_sub = np.zeros((V_sp, self.hidden_size), dtype=w_full.dtype)
-      s_sub = np.zeros((V_sp,), dtype=s_full.dtype)
-      w_sub[:V_s] = w_full[sv_np]
-      s_sub[:V_s] = s_full[sv_np]
-      self._short_out_fp8_w = Tensor(w_sub, device=dev).realize()
-      self._short_out_fp8_s = Tensor(s_sub, device=dev).realize()
-      self._short_to_full = Tensor(sv_np, dtype=dtypes.int32, device=dev).realize()
-      self._short_v = V_s
-      self._short_v_pad = V_sp
+    if target.output.fp8_weight is not None and target.output.fp8_scale is not None:
+      sv_np = None
+      if sv_env and sv_env != "0":
+        import numpy as np
+        sv_np = np.load(sv_env).astype(np.int32)
+      elif bool(getenv("DFLASH_HOTVOCAB", 1)) and self.vocab_size == 200058:
+        from tinygrad.llm.dflash2_hotvocab import load_inkling2_hotvocab_64k
+        sv_np = load_inkling2_hotvocab_64k()
+      if sv_np is not None:
+        import numpy as np
+        assert sv_np.ndim == 1 and len(sv_np) > 0 and int(sv_np.max()) < self.vocab_size
+        V_s = int(len(sv_np))
+        V_sp = ((V_s + 127) // 128) * 128
+        w_full = target.output.fp8_weight.numpy()
+        s_full = target.output.fp8_scale.numpy()
+        w_sub = np.zeros((V_sp, self.hidden_size), dtype=w_full.dtype)
+        s_sub = np.zeros((V_sp,), dtype=s_full.dtype)
+        w_sub[:V_s] = w_full[sv_np]
+        s_sub[:V_s] = s_full[sv_np]
+        self._short_out_fp8_w = Tensor(w_sub, device=dev).realize()
+        self._short_out_fp8_s = Tensor(s_sub, device=dev).realize()
+        self._short_to_full = Tensor(sv_np, dtype=dtypes.int32, device=dev).realize()
+        self._short_v = V_s
+        self._short_v_pad = V_sp
 
     # Per-slot context KV ring: (max_batch, 5, 2, 2048, 8, 128) bf16 = 41.94 MB/slot
     self.ring_bf16 = Tensor.zeros(self.max_batch, 5, 2, DFLASH_WIN, 8, 128, dtype=dtypes.bfloat16, device=dev).realize()
