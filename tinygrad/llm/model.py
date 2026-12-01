@@ -2409,7 +2409,8 @@ class Transformer:
 
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None,
-                realize=bool(getenv("REALIZE", 0)), shard:int=1, max_batch:int=1, kv_cache:str="fp16") -> tuple[Transformer, dict]:
+                realize=bool(getenv("REALIZE", 0)), shard:int=1, max_batch:int=1, kv_cache:str="fp16",
+                lora:str|pathlib.Path|None=None) -> tuple[Transformer, dict]:
     # TODO: remove the need for copy to default device
     kv, entries = gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf)
     arch = kv['general.architecture']
@@ -2587,10 +2588,55 @@ class Transformer:
       for s in (params:=nn.state.get_parameters(model)): s.replace(s.contiguous())
       Tensor.realize(*params)
     for i in config.ple.layers if config.ple else (): model.blk[i].ple.table = GGUFPackedTable(unwrap(ple_entry))
+    if lora is not None:
+      assert shard == 1, "--lora is currently only supported with shard=1"
+      model.apply_lora(lora, devices[0])
     if shard == 1 and cuda_custom_kernels_supported(devices[0]):
       if getenv("CUDA_FP8_WEIGHTS", 1): model.quantize_cuda_fp8_weights(devices[0])
       model.prepare_cuda_fast_path(devices[0])
     return model, kv
+
+  def apply_lora(self, lora_path:str|pathlib.Path, device:str):
+    p = pathlib.Path(lora_path)
+    if p.is_dir():
+      cfg_path, st_path = p / "adapter_config.json", p / "adapter_model.safetensors"
+      if not st_path.exists() and (p / "vllm" / "adapter_model.safetensors").exists():
+        cfg_path, st_path = p / "vllm" / "adapter_config.json", p / "vllm" / "adapter_model.safetensors"
+    else:
+      st_path, cfg_path = p, p.parent / "adapter_config.json"
+    assert st_path.exists() and cfg_path.exists(), f"LoRA files not found at {lora_path}"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    r, alpha = float(cfg["r"]), float(cfg["lora_alpha"])
+    scale = (alpha / math.sqrt(r)) if cfg.get("use_rslora") else (alpha / r)
+    st = nn.state.safe_load(st_path)
+    proj_map = {"q_proj": "attn_q", "wq_du": "attn_q", "k_proj": "attn_k", "wk_dv": "attn_k",
+                "v_proj": "attn_v", "wv_dv": "attn_v", "o_proj": "attn_output", "wo_ud": "attn_output"}
+    pat = re.compile(r"layers\.(\d+)\.(?:self_attn|attn)\.(q_proj|k_proj|v_proj|o_proj|wq_du|wk_dv|wv_dv|wo_ud)(?:\.linear)?\.lora_(A|B)\.weight$")
+    pairs: dict[tuple[int, str], dict[str, Tensor]] = {}
+    for k, v in st.items():
+      m_re = pat.search(k)
+      assert m_re is not None, f"unrecognized LoRA tensor key: {k}"
+      pairs.setdefault((int(m_re.group(1)), proj_map[m_re.group(2)]), {})[m_re.group(3)] = v
+    assert pairs, f"no LoRA pairs found in {st_path}"
+    for (layer_idx, attr), ab in sorted(pairs.items()):
+      assert "A" in ab and "B" in ab, f"incomplete LoRA pair for blk.{layer_idx}.{attr}: {list(ab)}"
+      m = getattr(self.blk[layer_idx], attr)
+      orig_dt = m.weight.dtype
+      raw = raw_native_weight(m.weight)
+      if raw is not None: w_base, store_dt = raw[0].bitcast(raw[1]).reshape(m.weight.shape), raw[1]
+      else: w_base, store_dt = m.weight, orig_dt
+      a, b = ab["A"], ab["B"]
+      assert b.shape[0] == m.weight.shape[0] and a.shape[1] == m.weight.shape[1] and b.shape[1] == a.shape[0], \
+        f"LoRA shape mismatch on blk.{layer_idx}.{attr}: W={m.weight.shape}, B={b.shape}, A={a.shape}"
+      w_merged = (w_base.float() + (b.to(device).float() @ a.to(device).float()) * scale).cast(store_dt).contiguous()
+      Tensor.realize(w_merged)
+      m.weight = w_merged.cast(orig_dt) if store_dt != orig_dt else w_merged
+      if raw is not None: assert raw_native_weight(m.weight) is not None, f"merged blk.{layer_idx}.{attr} lost native buffer"
+    n_merged = len(pairs)
+    del st, pairs
+    gc.collect()
+    Device[device].allocator.free_cache()
+    print(f"merged LoRA \"{lora_path}\" (r={int(r)}, alpha={alpha:g}, scale={scale:g}, {n_merged} projections)")
 
   def prepare_cuda_fast_path(self, device:str):
     use_rel = self.config.rel_attn is not None and getenv("CUDA_FUSED_REL_ATTN", 1)

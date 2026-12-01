@@ -86,6 +86,7 @@ def main():
   parser.add_argument("--kv_cache", type=str, choices=("fp16", "fp8"), default="fp16", help="Full-KV cache precision on CUDA (fp16 or fp8)")
   parser.add_argument("--dflash2", type=str, default=None, help="Path to Inkling-2-Mini DFlash 2 drafter HF directory")
   parser.add_argument("--eagle", type=str, default=None, help="Path to Inkling-2-Mini TinyEagle drafter directory")
+  parser.add_argument("--lora", type=str, default=None, help="Path to PEFT/vLLM LoRA adapter directory or safetensors file to merge at load time")
   parser.add_argument("--host", type=str, default="", help="Bind host for --serve (e.g. 127.0.0.1)")
   args = parser.parse_args()
   if args.benchmark: args.max_context = max(args.max_context, round_up(sum(args.benchmark)+1, 1024))
@@ -95,7 +96,7 @@ def main():
   with Context(DEBUG=max(DEBUG.value, 1 if args.serve else 0)):
     path = fetch(models.get(args.model, args.model))
     if path.is_dir(): model, kv = Transformer.from_hf(path, args.max_context, shard=args.shard)
-    else: model, kv = Transformer.from_gguf(path, args.max_context, shard=args.shard, max_batch=args.max_batch, kv_cache=args.kv_cache)
+    else: model, kv = Transformer.from_gguf(path, args.max_context, shard=args.shard, max_batch=args.max_batch, kv_cache=args.kv_cache, lora=args.lora)
   model_name = args.model_alias or kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
   print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "
