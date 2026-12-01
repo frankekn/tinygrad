@@ -1,10 +1,10 @@
 from __future__ import annotations
-import ctypes, json, pathlib, struct, time
+import ctypes, gc, json, pathlib, struct, time
 import numpy as np
 from tinygrad import Tensor, TinyJit, Device, dtypes, nn
 from tinygrad.helpers import getenv
 from tinygrad.llm.cuda_kernels import (
-  quantize_bf16_to_fp8_rowwise, cuda_dense_fp8_gemv, cuda_dense_fp8_gemm_tc, cuda_rmsnorm,
+  quantize_bf16_to_fp8_rowwise, unpack_bf16x_to_bf16, cuda_dense_fp8_gemv, cuda_dense_fp8_gemm_tc, cuda_rmsnorm,
   cuda_dflash2_swiglu, cuda_eagle_eh_fuse, cuda_eagle_kv_ingest, cuda_eagle_rope_kv_attn,
   cuda_eagle_top16_sample, GenericCUDAGraph,
 )
@@ -79,14 +79,24 @@ class TinyEagleDrafter:
     self.short_to_full = weights["short_to_full"].to(dev).cast(dtypes.int32).contiguous().realize()
     assert int(self.short_to_full.shape[0]) == self.draft_vocab
 
-    # Compact 32k LM head sliced directly from target.output FP8 weights (zero extra disk storage!)
-    assert target.output.fp8_weight is not None and target.output.fp8_scale is not None
-    idx_np = self.short_to_full.numpy().astype(np.int64)
-    w_all = target.output.fp8_weight.numpy()
-    s_all = target.output.fp8_scale.numpy()
-    self.head_fp8 = Tensor(np.ascontiguousarray(w_all[idx_np]), device=dev).realize()
-    self.head_scale = Tensor(np.ascontiguousarray(s_all[idx_np]), device=dev).realize()
-    del w_all, s_all
+    # Compact 32k LM head sliced directly from target.output weights (zero extra disk storage!)
+    if target.output.fp8_weight is not None and target.output.fp8_scale is not None:
+      idx_np = self.short_to_full.numpy().astype(np.int64)
+      w_all = target.output.fp8_weight.numpy()
+      s_all = target.output.fp8_scale.numpy()
+      self.head_fp8 = Tensor(np.ascontiguousarray(w_all[idx_np]), device=dev).realize()
+      self.head_scale = Tensor(np.ascontiguousarray(s_all[idx_np]), device=dev).realize()
+      del w_all, s_all
+    elif target.output.bf16x is not None:
+      w_bf16 = unpack_bf16x_to_bf16(*target.output.bf16x).realize()
+      w_sub = w_bf16[self.short_to_full].contiguous().realize()
+      self.head_fp8, self.head_scale = quantize_bf16_to_fp8_rowwise(w_sub, dtypes.bfloat16, self.draft_vocab, self.hidden_size)
+      Tensor.realize(self.head_fp8, self.head_scale)
+      del w_sub, w_bf16
+      gc.collect()
+      Device[dev].allocator.free_cache()
+    else:
+      raise AssertionError("EAGLE drafter requires target.output.fp8_weight or target.output.bf16x")
 
     # 1-layer causal KV ring: (max_batch, 2, 2048, 8, 128) bf16 = 8.39 MB/slot!
     self.ring_bf16 = Tensor.zeros(self.max_batch, 2, EAGLE_WIN, 8, 128, dtype=dtypes.bfloat16, device=dev).realize()

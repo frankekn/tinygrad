@@ -1,10 +1,10 @@
 from __future__ import annotations
-import ctypes, json, math, os, pathlib, struct, time
+import ctypes, gc, json, math, os, pathlib, struct, time
 from dataclasses import dataclass
 from tinygrad import Tensor, TinyJit, Device, dtypes, nn
 from tinygrad.helpers import getenv
 from tinygrad.llm.cuda_kernels import (
-  quantize_bf16_to_fp8_rowwise, cuda_dense_fp8_gemv, cuda_dense_fp8_gemm_tc, cuda_rmsnorm,
+  quantize_bf16_to_fp8_rowwise, unpack_bf16x_to_bf16, cuda_dense_fp8_gemv, cuda_dense_fp8_gemm_tc, cuda_rmsnorm,
   cuda_dflash2_conv, cuda_dflash2_swiglu, cuda_dflash2_block_qkv, cuda_dflash2_ctx_kv,
   cuda_dflash2_ctx_kv_batch, cuda_dflash2_attn, cuda_dflash2_top16_select, cuda_write_i32_buf,
   cuda_read_i32_buf, cuda_read_f32_buf, GenericCUDAGraph,
@@ -318,6 +318,8 @@ class DFlash2Drafter:
     self._short_to_full: Tensor | None = None
     self._short_out_fp8_w: Tensor | None = None
     self._short_out_fp8_s: Tensor | None = None
+    self._full_out_fp8_w: Tensor | None = None
+    self._full_out_fp8_s: Tensor | None = None
     self._short_v: int = 0
     self._short_v_pad: int = 0
     sv_env = os.environ.get("DFLASH_SHORT_VOCAB", "").strip()
@@ -345,6 +347,38 @@ class DFlash2Drafter:
         self._short_to_full = Tensor(sv_np, dtype=dtypes.int32, device=dev).realize()
         self._short_v = V_s
         self._short_v_pad = V_sp
+    elif target.output.bf16x is not None:
+      sv_np = None
+      if sv_env and sv_env != "0":
+        import numpy as np
+        sv_np = np.load(sv_env).astype(np.int32)
+      elif bool(getenv("DFLASH_HOTVOCAB", 1)) and self.vocab_size == 200058:
+        from tinygrad.llm.dflash2_hotvocab import load_inkling2_hotvocab_64k
+        sv_np = load_inkling2_hotvocab_64k()
+      w_bf16 = unpack_bf16x_to_bf16(*target.output.bf16x).realize()
+      if sv_np is not None:
+        assert sv_np.ndim == 1 and len(sv_np) > 0 and int(sv_np.max()) < self.vocab_size
+        V_s = int(len(sv_np))
+        V_sp = ((V_s + 127) // 128) * 128
+        idx_t = Tensor(sv_np, dtype=dtypes.int32, device=dev).realize()
+        w_sub_bf16 = w_bf16[idx_t]
+        if V_sp > V_s: w_sub_bf16 = w_sub_bf16.pad(((0, V_sp - V_s), (0, 0)))
+        w_sub_bf16 = w_sub_bf16.contiguous().realize()
+        w_fp8, s_fp8 = quantize_bf16_to_fp8_rowwise(w_sub_bf16, dtypes.bfloat16, V_sp, self.hidden_size)
+        Tensor.realize(w_fp8, s_fp8)
+        self._short_out_fp8_w, self._short_out_fp8_s = w_fp8, s_fp8
+        self._short_to_full = idx_t
+        self._short_v, self._short_v_pad = V_s, V_sp
+        del w_sub_bf16
+      else:
+        w_pad = w_bf16.pad(((0, self.v_pad - int(w_bf16.shape[0])), (0, 0))).contiguous().realize() if int(w_bf16.shape[0]) < self.v_pad else w_bf16
+        w_fp8, s_fp8 = quantize_bf16_to_fp8_rowwise(w_pad, dtypes.bfloat16, self.v_pad, self.hidden_size)
+        Tensor.realize(w_fp8, s_fp8)
+        self._full_out_fp8_w, self._full_out_fp8_s = w_fp8, s_fp8
+        del w_pad
+      del w_bf16
+      gc.collect()
+      Device[dev].allocator.free_cache()
 
     # Per-slot context KV ring: (max_batch, 5, 2, 2048, 8, 128) bf16 = 41.94 MB/slot
     self.ring_bf16 = Tensor.zeros(self.max_batch, 5, 2, DFLASH_WIN, 8, 128, dtype=dtypes.bfloat16, device=dev).realize()
@@ -612,7 +646,8 @@ class DFlash2Drafter:
         out_fp8_w, out_fp8_s = self._short_out_fp8_w, self._short_out_fp8_s
         head_v_pad, head_v_real, head_s2f = self._short_v_pad, self._short_v, self._short_to_full
       else:
-        out_fp8_w, out_fp8_s = target.output.fp8_weight, target.output.fp8_scale
+        out_fp8_w = target.output.fp8_weight if target.output.fp8_weight is not None else self._full_out_fp8_w
+        out_fp8_s = target.output.fp8_scale if target.output.fp8_scale is not None else self._full_out_fp8_s
         head_v_pad, head_v_real, head_s2f = self.v_pad, self.vocab_size, None
 
       @TinyJit
