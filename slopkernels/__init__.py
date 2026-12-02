@@ -86,7 +86,9 @@ def _b_qgemv() -> UOp:
   cq8 = k_q8.call(xq, xds, p_x)
   k_sdot4_pipe = UOp.sink(k_sd.call(p_out, p_raw, xq.after(cq8), xds.after(cq8), p_grid))
   eff_tok = (gr > 0).where(gr, tok)
-  cond_sdot4 = (arch >= 11) & is_moe.logical_not() & (inf >= 1024) & (outf % 4).eq(0) & (eff_tok >= 4) & (eff_tok <= 15) & tok.eq(xrows)
+  cond_sdot4 = ((arch >= 11) & is_moe.logical_not() & (inf >= 1024) & (outf % 4).eq(0) &
+                ((eff_tok >= 4) | (qt.eq(_gguf.MXFP4) & (eff_tok >= 2) & (inf >= 2048) & (outf >= 512))) &
+                (eff_tok <= 15)) & tok.eq(xrows)
   # 3-kernel RDNA4 MoE FP8 WMMA pipeline (route -> quant_x_frag -> gemm_fp8)
   max_tiles, ne_safe = (tok // 16 + ne).maximum(1), ne.maximum(1)
   kt_m = (inf // 128).maximum(1)
@@ -213,6 +215,83 @@ def _b_gd() -> UOp:
           _p(6, (ba, hd, vt * 4, K), "f32"))
   return _amd._gated_delta_prefill_kernel(*args, k_blks=kb, alpha_k=ak, start_pos=sp, arch=arch)
 
+def _b_kv_write_slots(fp8:bool) -> UOp:
+  B, mb, H_KV, nb, db, T = _t("B", 1, 64), _t("max_b", 1, 64), _t("H_KV", 1, 256), _t("n_blks", 1, 1 << 16), _t("d_blks", 1, 8), _t("T", 1, 4096)
+  D, tv = db * 64, _v(6, "T_valid")
+  fn = _amd._amd_kv_write_fp8_slots_kernel if fp8 else _amd._amd_kv_write_fp16_slots_kernel
+  dt = "u8" if fp8 else "f16"
+  return fn(_p(0, (1,), "f32"), _p(1, (2, mb, H_KV, nb * 32, D), dt), _p(2, (B, H_KV, T, D), "f32"),
+            _p(3, (B, H_KV, T, D), "f32"), _p(4, (B,), "i32"), _p(5, (B,), "i32"), T_valid=tv)
+
+def _b_flash_decode_fp8_slots() -> UOp:
+  B, mb, H_KV, G, db, C, nb = (_t("B", 1, 64), _t("max_b", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 8),
+                               _t("d_blks", 1, 8), _t("C", 1, 64), _t("n_blks", 1, 1 << 16))
+  H, D, mklen = H_KV * G, db * 64, _v(5, "max_kv_len")
+  b1 = G * ((D + 4) * 2 + 8)
+  waves = (16 * b1 <= 65536).where(16, (8 * b1 <= 65536).where(8, (4 * b1 <= 65536).where(4, (2 * b1 <= 65536).where(2, 1))))
+  can_gs2 = (G % 2).eq(0) & (waves >= 2)
+  gs = (can_gs2 & (db.eq(2) | (db >= 4))).where(2, 1)
+  lpt = (db.eq(1)).where(8, (db.eq(2) & ((waves // gs) * G <= 112)).where(16, 32))
+  k_part = _amd._amd_flash_decode_fp8_slots_partial(
+    _p(0, (B, H, C, D), "f32"), _p(1, (B, H, C, 2), "f32"), _p(2, (B, H, 1, D), "f16"),
+    _p(3, (2, mb, H_KV, nb * 64, D), "u8"), _p(4, (B,), "i32"), _p(5, (B,), "i32"),
+    max_kv_len=_v(6, "max_kv_len"), d_blks=db, group=G, waves=waves, g_split=gs, lanes_per_tok=lpt)
+  k_comb = _amd._amd_flash_decode_combine(_p(0, (B, H, 1, D), "f32"), _p(1, (B, H, C, D), "f32"),
+                                          _p(2, (B, H, C, 2), "f32"), valid_kv_len=_v(3, "max_kv_len"))
+  partial, stats = UOp.alloc((B, H, C, D), dtypes.float32, slot=0), UOp.alloc((B, H, C, 2), dtypes.float32, slot=1)
+  cp = k_part.call(partial, stats, _p(1, (B, H, 1, D), "f16"), _p(2, (2, mb, H_KV, nb * 64, D), "u8"),
+                   _p(3, (B,), "i32"), _p(4, (B,), "i32"), mklen)
+  return UOp.sink(k_comb.call(_p(0, (B, H, 1, D), "f32"), partial.after(cp), stats.after(cp), mklen))
+
+def _b_fa_fp8_slot() -> UOp:
+  mb_s, H, H_KV, db, nb, m_blks = (_t("max_b", 1, 64), _t("H", 1, 256), _t("H_KV", 1, 256),
+                                   _t("d_blks", 1, 8), _t("n_blks", 1, 1 << 16), _t("m_blks", 1, 4096))
+  vkl, ql, sid, D = _v(3, "valid_kv_len"), _v(4, "q_len"), _v(5, "slot_id"), db * 64
+  args = (_p(0, (1, H, m_blks * 32, D), "f32").reshape((H, m_blks * 32, D)),
+          _p(1, (1, H, m_blks * 32, D), "f16").reshape((H, m_blks * 32, D)),
+          _p(2, (2, mb_s, H_KV, nb * 32, D), "u8"))
+  return _amd._amd_flash_attn_fp8_slot(*args, valid_kv_len=vkl + ql, q_start=vkl, slot_id=sid, d_blks=db)
+
+def _b_short_conv_slots() -> UOp:
+  B, mb, T, C = _t("batch", 1, 64), _t("max_b", 1, 64), _t("tokens", 1, 4096), _t("channels", 1, 1 << 18)
+  tv = _v(6, "T_valid")
+  return _amd._amd_short_conv_slots_kernel(_p(0, (B, T, C), "f32"), _p(1, (mb, 3, C), "f32"),
+                                           _p(2, (B, T, C), "f32"), _p(3, (C, 4), "f32"),
+                                           _p(4, (B,), "i32"), _p(5, (B,), "i32"), T_valid=tv)
+
+def _b_gd_slots() -> UOp:
+  tok, ba, mb, hd, vt, kb, ak, arch = (_t("tokens"), _t("batch", 1, 64), _t("max_b", 1, 64), _t("heads", 1, 256),
+                                       _t("v_tiles", 1, 1024), _t("k_blks", 1, 8), _t("alpha_k", 1, 256), _t("arch", 9, 12))
+  K = kb * 32
+  args = (_p(0, (ba, hd, tok, vt * 4), "f32"), _p(1, (ba, hd, tok, K), "f32"), _p(2, (ba, hd, tok, K), "f32"),
+          _p(3, (ba, hd, tok, vt * 4), "f32"), _p(4, (ba, hd, tok), "f32"), _p(5, (ba, hd, tok, ak), "f32"),
+          _p(6, (mb, hd, vt * 4, K), "f32"))
+  return _amd._gated_delta_prefill_kernel(*args, k_blks=kb, alpha_k=ak, start_pos=UOp.const(1, dtypes.weakint),
+                                          arch=arch, slot_ids=_p(7, (ba,), "i32"), positions=_p(8, (ba,), "i32"))
+
+def _b_kv_block_stage_copy() -> UOp:
+  mb, H_KV, nb, db, st_u32 = _t("max_b", 1, 64), _t("H_KV", 1, 256), _t("n_blks", 1, 1 << 16), _t("d_blks", 1, 8), _t("stage_u32s", 1, 1 << 28)
+  li, mtl, ts_flag = _t("layer_idx", 0, 256), _t("max_tok_len", 1, 4096), _t("to_stage", 0, 1)
+  D = db * 64
+  return _amd._amd_kv_block_stage_copy_kernel(
+    _p(0, (1,), "f32"), _p(1, (st_u32,), "u32"), _p(2, (2, mb, H_KV, nb * 32, D), "u8"),
+    slot_id=_v(3, "slot_id"), tok_start=_v(4, "tok_start"), tok_len=_v(5, "tok_len"),
+    layer_idx=li, max_tok_len=mtl, to_stage=ts_flag)
+
+def _b_slot_slice_3d_stage_copy() -> UOp:
+  mb, d1, d2, st_u32, st_off, ts_flag = (_t("max_b", 1, 64), _t("d1", 1, 1 << 16), _t("d2", 1, 1 << 18),
+                                         _t("stage_u32s", 1, 1 << 28), _t("stage_off", 0, 1 << 28), _t("to_stage", 0, 1))
+  return _amd._amd_slot_slice_stage_copy_kernel(
+    _p(0, (1,), "f32"), _p(1, (st_u32,), "u32"), _p(2, (mb, d1, d2), "f32"),
+    slot_id=_v(3, "slot_id"), stage_off=st_off, to_stage=ts_flag)
+
+def _b_slot_slice_4d_stage_copy() -> UOp:
+  mb, d1, d2, d3, st_u32, st_off, ts_flag = (_t("max_b", 1, 64), _t("d1", 1, 1024), _t("d2", 1, 1024), _t("d3", 1, 1024),
+                                             _t("stage_u32s", 1, 1 << 28), _t("stage_off", 0, 1 << 28), _t("to_stage", 0, 1))
+  return _amd._amd_slot_slice_stage_copy_kernel(
+    _p(0, (1,), "f32"), _p(1, (st_u32,), "u32"), _p(2, (mb, d1, d2, d3), "f32"),
+    slot_id=_v(3, "slot_id"), stage_off=st_off, to_stage=ts_flag)
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -221,6 +300,15 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "rdna4_flash_attn": functools.partial(_b_fa, True), "rdna3_flash_attn": functools.partial(_b_fa, False),
   "amd_hc_coeffs": _b_hc,
   "amd_gated_delta": _b_gd,
+  "amd_kv_write_fp8_slots": functools.partial(_b_kv_write_slots, True),
+  "amd_kv_write_fp16_slots": functools.partial(_b_kv_write_slots, False),
+  "amd_flash_decode_fp8_slots": _b_flash_decode_fp8_slots,
+  "rdna4_flash_attn_fp8_slot": _b_fa_fp8_slot,
+  "amd_short_conv_slots": _b_short_conv_slots,
+  "amd_gated_delta_slots": _b_gd_slots,
+  "amd_kv_block_stage_copy": _b_kv_block_stage_copy,
+  "amd_slot_slice_3d_stage_copy": _b_slot_slice_3d_stage_copy,
+  "amd_slot_slice_4d_stage_copy": _b_slot_slice_4d_stage_copy,
 }
 
 def _emit(name:str, fn:Callable[[], UOp]) -> tuple[pathlib.Path, str]:

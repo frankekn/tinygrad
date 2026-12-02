@@ -134,7 +134,7 @@ def main():
   # warmup the JIT
   if args.warmup or args.serve or args.dflash2 or args.eagle:
     with Context(DEBUG=max(DEBUG.value, 1)):
-      if (args.max_batch > 1 or args.dflash2 or args.eagle) and getattr(model, "_pos_buf", None) is not None: model.warmup_batched()
+      if ((args.max_batch > 1 or args.dflash2 or args.eagle or (args.prefix_cache_gb or 0) > 0 or args.kv_cache == "fp8") and (getattr(model, "_pos_buf", None) is not None or getattr(model, "_amd_batched", False))): model.warmup_batched()
       else: model.warmup()
 
   drafter = None

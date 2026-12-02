@@ -1,4 +1,5 @@
 from __future__ import annotations
+import numpy as np
 import collections, functools, json, os, pathlib, queue, re, socket, socketserver, threading, time, traceback, typing, uuid
 from tinygrad.helpers import DEBUG, colored, getenv, stderr_log
 from tinygrad.viz.serve import TCPServerWithReuse, Handler as VizHandler
@@ -186,10 +187,11 @@ class InklingStreamRouter:
 class Request:
   def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0,
                log_prefix:str="", top_p:float=1.0, top_k:int=0, min_p:float=0.0, presence_penalty:float=0.0,
-               seed:int|None=None, thinking_token_budget:int|None=None, in_thinking:bool=False):
+               seed:int|None=None, thinking_token_budget:int|None=None, in_thinking:bool=False, msg_cut:int|None=None):
     self.ids, self.disconnected, self.max_tokens, self.temperature, self.log_prefix = ids, disconnected, max_tokens, temperature, log_prefix
     self.top_p, self.top_k, self.min_p, self.presence_penalty, self.seed = top_p, top_k, min_p, presence_penalty, seed
     self.thinking_token_budget, self.in_thinking = thinking_token_budget, in_thinking
+    self.msg_cut = msg_cut
     self.finish_reason = "stop"
     self.cached_tokens = 0
     self.error: Exception|None = None
@@ -210,6 +212,11 @@ class SlotState:
     self.snap_tokens: list[int] = []
     self.last_used: float = 0.0
     self.seed: int = 0
+    self.rng: typing.Any = None
+    self.seen_tokens: set[int] = set()
+    self.thinking: bool = False
+    self.think_count: int = 0
+    self.think_budget: int | None = None
 
 class _PrefillJob:
   def __init__(self, slot:SlotState, req:Request, reusable:int, restore_cp:typing.Any, need_snap_restore:bool,
@@ -387,20 +394,24 @@ class PrefixCachePool:
         self.drafter.reset_slot(slot_id)
     self.touch(cp)
 
-  def compute_cut_points(self, ids:list[int], reusable:int, pending_ids:list[list[int]]) -> list[int]:
+  def compute_cut_points(self, ids:list[int], reusable:int, pending_ids:list[list[int]],
+                         extra_cuts:list[int]|None=None) -> list[int]:
     L = len(ids)
     if L - reusable < 128: return []
+    max_save_len = int(getenv("PREFIX_CACHE_MAX_SAVE_LEN", 65536 if getattr(self.model, "_amd_batched", False) else 16384))
     lcps: set[int] = set()
     for other in (*self.recent_prompts, *pending_ids):
       if other is ids: continue
       l = _lcp(ids, other)
       if reusable + 64 <= l < L - 1: lcps.add(l)
+    for ec in (extra_cuts or ()):
+      if reusable + 64 <= ec < L - 1 and ec <= max_save_len: lcps.add(ec)
     chosen: list[int] = []
     for l in sorted(lcps, reverse=True):
       if all(abs(l - c) >= 64 for c in chosen):
         chosen.append(l)
         if len(chosen) >= 2: break
-    if not chosen and reusable == 0 and 1024 <= L < 16384:
+    if not chosen and reusable == 0 and 1024 <= L < max_save_len:
       cold_cuts = (2048, 4096) if (getenv("CUDA_PREFILL_CHUNK", 1024) >= 2048 and L >= 2112) else (1024, 2048, 4096)
       for c in cold_cuts:
         if c < L - 64: chosen.append(c)
@@ -525,9 +536,21 @@ class Handler(VizHandler):
       else:
         thinking_budget = self.server.default_thinking_token_budget
       in_thinking = rendered.rstrip().endswith(tuple(f[0] for f in StreamRouter.FORMATS))
+      msg_cut: int | None = None
+      if (len(body["messages"]) >= 2 and body["messages"][-1].get("role") == "user"
+          and self.server.prefix_cache_gb > 0 and len(ids) >= 1024):
+        try:
+          p_kw = {k: v for k, v in render_kw.items() if k != "messages"}
+          p_kw["messages"] = body["messages"][:-1] + [{"role": "user", "content": ""}]
+          p_ids = self.server.tok.encode(self.server.template.render(**p_kw))
+          c_lcp = _lcp(ids, p_ids)
+          if 512 <= c_lcp < len(ids) - 1:
+            msg_cut = c_lcp
+        except Exception:
+          pass
       req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temp,
                     log_prefix=log_prefix, top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=presence_penalty,
-                    seed=seed, thinking_token_budget=thinking_budget, in_thinking=in_thinking)
+                    seed=seed, thinking_token_budget=thinking_budget, in_thinking=in_thinking, msg_cut=msg_cut)
       stream_options = body.get("stream_options", {})
       include_usage = not body.get("stream") or stream_options.get("include_usage", False)
       continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
@@ -732,6 +755,23 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     shutdown = False
     seed_seq = 0
     eos_ids = {t for t in (self.tok.eos_id, self.tok.eot_id, self.tok.eom_id) if t is not None}
+    amd_batched = bool(getattr(self.model, "_amd_batched", False))
+    think_start_id = self.tok._special_tokens.get("<think>")
+    think_end_id = self.tok._special_tokens.get("</think>")
+    max_save_len = int(getenv("PREFIX_CACHE_MAX_SAVE_LEN", 65536 if amd_batched else 16384))
+    def _slot_sampler(st:SlotState, rq:Request) -> dict:
+      return {"temperature": rq.temperature, "top_k": rq.top_k, "top_p": rq.top_p, "min_p": rq.min_p,
+              "presence_penalty": rq.presence_penalty, "seen_tokens": st.seen_tokens, "rng": st.rng}
+    def _apply_think_budget(st:SlotState, tok_id:int) -> int:
+      if st.thinking and st.think_budget is not None and st.think_count >= st.think_budget and think_end_id is not None:
+        st.thinking = False
+        tok_id = int(think_end_id)
+      else:
+        if think_start_id is not None and tok_id == think_start_id: st.thinking = True
+        elif think_end_id is not None and tok_id == think_end_id: st.thinking = False
+        elif st.thinking: st.think_count += 1
+      st.seen_tokens.add(tok_id)
+      return tok_id
     interleave_en = bool(getenv("SERVE_INTERLEAVE_PREFILL", 1))
     interleave_chunk = max(256, int(getenv("SERVE_INTERLEAVE_CHUNK", 2048)))
     interleave_dec_steps = max(1, int(getenv("SERVE_INTERLEAVE_DECODE_STEPS", 1)))
@@ -787,6 +827,11 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           restore_dt = 0.0
           seed_seq += 1
           s.seed = (seed_seq * 0x9E3779B97F4A7C15) & 0xffffffffffffffff
+          s.rng = np.random.default_rng(req.seed) if req.seed is not None else None
+          s.seen_tokens = set()
+          s.thinking = bool(req.in_thinking)
+          s.think_count = 0
+          s.think_budget = int(req.thinking_token_budget) if (req.thinking_token_budget is not None and int(req.thinking_token_budget) >= 0) else None
           cuts: list[int] = []
           mode_str = "cold"
           on_taps = None
@@ -810,7 +855,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                   self.drafter.ingest_pending_last_h(s.slot_id, reusable - 1, req.ids[reusable])
                 if reusable == 0 or self.drafter.ring_end[s.slot_id] != reusable:
                   self.drafter.reset_slot(s.slot_id)
-              cuts = pool.compute_cut_points(req.ids, reusable, [p.ids for p in pending])
+              cuts = pool.compute_cut_points(req.ids, reusable, [p.ids for p in pending],
+                                             extra_cuts=[req.msg_cut] if req.msg_cut is not None else None)
               if self.drafter is not None:
                 on_taps = self.drafter.make_prefill_on_taps(s.slot_id, req.ids, cut_points=cuts)
               def _on_cut(cut_pos:int, _s=s, _req=req, _cp=cur_parent, _csdt=cut_save_dt, _L=L) -> None:
@@ -872,10 +918,11 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         save_dt = 0.0
         try:
           t_pf0 = time.perf_counter()
+          pf_kw = {"sampler": _slot_sampler(s, req)} if amd_batched else {}
           first_tok = self.model.prefill_slot(req.ids, pf_job.sp, s.slot_id, temperature=req.temperature,
                                               cut_points=pf_job.cuts if pool is not None else None,
                                               on_cut=pf_job.on_cut if pool is not None else None,
-                                              on_taps=pf_job.on_taps, seed=s.seed, end_pos=step_end)
+                                              on_taps=pf_job.on_taps, seed=s.seed, end_pos=step_end, **pf_kw)
           chunk_dt = time.perf_counter() - t_pf0
           pf_job.pf_dt += chunk_dt
           pf_job.sp = step_end
@@ -892,6 +939,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           s.prefilling = False
           s.cached_tokens = list(req.ids)
           s.pos = L
+          if amd_batched: first_tok = _apply_think_budget(s, first_tok)
           if not self.tok.is_end(first_tok):
             req.out.put(first_tok)
             first_emitted = True
@@ -900,7 +948,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           save_dt += pf_job.cut_save_dt[0]
           t_end_sv0 = time.perf_counter()
           if pool is not None:
-            save_end = (L <= 16384 or bool(pending) or pf_job.restore_cp is not None)
+            save_end = (L <= max_save_len or bool(pending) or pf_job.restore_cp is not None)
             if save_end and (pf_job.restore_cp is not None or reusable == 0 or uncached >= 128):
               t_sv0 = time.perf_counter()
               pool.save(s.slot_id, req.ids, parent_cp=pf_job.cur_parent[0])
@@ -1060,11 +1108,13 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
 
       try:
         t_dec0 = time.perf_counter()
+        dec_kw = {"samplers": [_slot_sampler(s, s.req) for s in active if s.req is not None]} if amd_batched else {}
         next_toks = self.model.decode_step_slots(
           [s.slot_id for s in active],
           [s.next_tok for s in active],
           [s.pos for s in active],
           [s.req.temperature for s in active if s.req is not None],
+          **dec_kw,
         )
         step_dt = time.perf_counter() - t_dec0
       except Exception as e:
@@ -1088,6 +1138,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       if pf_dec_budget > 0: pf_dec_budget -= 1
       for s, nxt in zip(active, next_toks):
         assert s.req is not None
+        if amd_batched: nxt = _apply_think_budget(s, nxt)
         s.cached_tokens.append(s.next_tok)
         s.pos += 1
         if self.tok.is_end(nxt):
@@ -1108,7 +1159,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           s.n_gen += 1
 
   def serve_forever(self, poll_interval:float=0.5):
-    batched = getattr(self.model, "_pos_buf", None) is not None and (getattr(self.model, "max_batch", 1) > 1 or self.drafter is not None)
+    batched = (getattr(self.model, "_pos_buf", None) is not None or getattr(self.model, "_amd_batched", False)) and (getattr(self.model, "max_batch", 1) > 1 or self.drafter is not None)
     pool: PrefixCachePool | None = None
     if batched and self.prefix_cache_gb > 0:
       pool = PrefixCachePool(self.model, int(self.prefix_cache_gb * (1024 ** 3)), drafter=self.drafter)

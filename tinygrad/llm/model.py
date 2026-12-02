@@ -5,6 +5,7 @@ from typing import Callable
 import numpy as np
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device, Context
 from tinygrad.dtype import DType, least_upper_dtype
+from tinygrad.device import Buffer, BufferSpec
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed, ggml_data_to_tensor
 from tinygrad.llm.cuda_kernels import (cuda_custom_kernels_supported, raw_native_weight, _as_contig, _supports_hw_fp4,
                                        cuda_moe_nvfp4_gemv, cuda_moe_bf16_gemv, cuda_dense_bf16_gemv,
@@ -1029,6 +1030,19 @@ class FFNBlock:
     if (hc:=self.config.hc) is not None and hc.pre_delayed: pre = rest.pop()
     return out, rest[0] if rest else None, pre
 
+  def forward_amd_slots(self, x:Tensor, slot_ids:Tensor, positions:Tensor, kv_lens:Tensor|None,
+                        start_pos:int|UOp, T_valid:int|UOp, max_kv_len:UOp|None, slot_id_uop:UOp|None,
+                        t_valid_t:Tensor|None) -> Tensor:
+    self._init_state(x)
+    @function(precompile=True, allow_implicit=True)
+    def _run_amd(x:Tensor, slot_ids:Tensor, positions:Tensor, kv_lens:Tensor|None,
+                 start_pos:int|UOp, T_valid:int|UOp, max_kv_len:UOp|None, slot_id_uop:UOp|None,
+                 t_valid_t:Tensor|None) -> Tensor:
+      x = x + self._attention_amd_slots(self.attn_norm(x), slot_ids, positions, kv_lens,
+                                        start_pos, T_valid, max_kv_len, slot_id_uop, t_valid_t)
+      return (x + self._feed_forward(self.ffn_norm(x), None)).contiguous()
+    return _run_amd(x, slot_ids, positions, kv_lens, start_pos, T_valid, max_kv_len, slot_id_uop, t_valid_t)
+
 class TransformerBlock(FFNBlock):
   def __init__(self, config:TransformerConfig):
     super().__init__(config)
@@ -1098,14 +1112,62 @@ class TransformerBlock(FFNBlock):
     if self.indexer is None or self.config.max_context <= self.indexer.idx.top_k: return idx_mask
     return self.indexer(x, x, start_pos, self.freqs_cis)
 
+  def _attention_amd_slots(self, x:Tensor, slot_ids:Tensor, positions:Tensor, kv_lens:Tensor|None,
+                           start_pos:int|UOp, T_valid:int|UOp, max_kv_len:UOp|None, slot_id_uop:UOp|None,
+                           t_valid_t:Tensor|None) -> Tensor:
+    q, k, v = self.attn_q(x), self.attn_k(x), self.attn_v(x)
+    if self.config.qk_norm and self.config.qk_norm != self.config.head_dim: q, k = self.attn_q_norm(q), self.attn_k_norm(k)
+    B, T, _ = (int(x.shape[0]), int(x.shape[1]), int(x.shape[2]))
+    if self.config.attn_output_gate:
+      qg = q.reshape(B, T, self.config.n_heads, 2, self.config.head_dim)
+      q, gate = qg[:, :, :, 0, :], qg[:, :, :, 1, :].reshape(B, T, self.config.n_heads * self.config.head_dim)
+    q = q.reshape(B, T, self.config.n_heads,    self.config.head_dim).transpose(1, 2)
+    k = k.reshape(B, T, self.config.n_kv_heads, self.config.head_dim).transpose(1, 2)
+    v = v.reshape(B, T, self.config.n_kv_heads, self.config.head_dim).transpose(1, 2)
+    if self.config.qk_norm == self.config.head_dim: q, k = self.attn_q_norm(q), self.attn_k_norm(k)
+
+    if T == 1:
+      freqs = self.freqs_cis[positions].unsqueeze(1)
+    else:
+      freqs = self.freqs_cis[start_pos : start_pos + T].unsqueeze(0)
+    q = apply_rope(q[..., :self.config.rope_dim], freqs, self.config.rope_interleave).cat(q[..., self.config.rope_dim:], dim=-1)
+    k = apply_rope(k[..., :self.config.rope_dim], freqs, self.config.rope_interleave).cat(k[..., self.config.rope_dim:], dim=-1)
+
+    _, max_b, sh_hkv, N_phys, D = (int(d) for d in self.cache_kv.shape)
+    tv_uop = T_valid if isinstance(T_valid, UOp) else UOp.const(int(T_valid))
+    assert getattr(self, "_kv_cache", "fp16") == "fp8", "AMD multi-slot attention currently requires --kv_cache fp8"
+    w_dummy = _run_kernel("amd_kv_write_fp8_slots", (1,), x.device,
+                          self.cache_kv, k.float().contiguous(), v.float().contiguous(), slot_ids, positions, tv_uop,
+                          B=B, max_b=max_b, H_KV=sh_hkv, n_blks=N_phys // 32, d_blks=D // 64, T=T)
+    assert w_dummy is not None
+    kv_dep = Tensor(self.cache_kv.uop.after(w_dummy.uop))
+    if T == 1:
+      assert kv_lens is not None and max_kv_len is not None
+      C = min(max(16, 64 // (B * sh_hkv)), 64, ceildiv(N_phys, 64))
+      attn = _run_kernel("amd_flash_decode_fp8_slots", (B, self.config.n_heads, 1, D), x.device,
+                         q.half().contiguous(), kv_dep, slot_ids, kv_lens, max_kv_len,
+                         B=B, max_b=max_b, H_KV=sh_hkv, G=self.config.n_heads // sh_hkv, d_blks=D // 64, C=C, n_blks=N_phys // 64)
+    else:
+      assert B == 1 and T % 32 == 0 and slot_id_uop is not None
+      sp_uop = start_pos if isinstance(start_pos, UOp) else UOp.const(int(start_pos))
+      attn = _run_kernel("rdna4_flash_attn_fp8_slot", (1, self.config.n_heads, T, D), x.device,
+                         q.half().contiguous(), kv_dep, sp_uop, tv_uop, slot_id_uop,
+                         max_b=max_b, H=self.config.n_heads, H_KV=sh_hkv, d_blks=D // 64, n_blks=N_phys // 32, m_blks=T // 32)
+    assert attn is not None
+    attn = attn.transpose(1, 2).reshape(B, T, -1)
+    return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
+
   def _init_state(self, x:Tensor):
     if not hasattr(self, "cache_kv"):
+      b_alloc = int(getattr(self, "_max_batch", x.shape[0]))
+      kv_dt = dtypes.uint8 if getattr(self, "_kv_cache", "fp16") == "fp8" else dtypes.half
       # zeroed so the flash kernels can safely read whole tiles past the valid region (masked lanes multiply by 0)
-      self.cache_kv = Tensor.zeros(2, x.shape[0], self.config.n_kv_heads, self.config.max_context, self.config.head_dim,
-                                   dtype=dtypes.half, device=x.device if isinstance(x.device, str) else None)
+      self.cache_kv = Tensor.zeros(2, b_alloc, self.config.n_kv_heads, self.config.max_context, self.config.head_dim,
+                                   dtype=kv_dt, device=x.device if isinstance(x.device, str) else None)
       if isinstance(x.device, tuple): self.cache_kv = self.cache_kv.shard(x.device, 2).realize()
       # start_pos and T have independent symbolic bounds, the slice can overrun the context by all but one of T
-      self.freqs_cis = precompute_freqs_cis(self.config.rope_dim, self.config.max_context + x.max_shape[1]-1, self.config.rope_theta,
+      extra_t = max(int(x.max_shape[1]), 1024)
+      self.freqs_cis = precompute_freqs_cis(self.config.rope_dim, self.config.max_context + extra_t, self.config.rope_theta,
                                             device=x.device, yarn=self.config.yarn)
     if self.indexer: self.indexer._init_state(x)
 
@@ -1751,12 +1813,60 @@ class GatedDeltaNetBlock(FFNBlock):
     if symbolic: z = z[:, :T]
     return self.ssm_out(z.reshape(B, T, -1))
 
+  def _attention_amd_slots(self, x:Tensor, slot_ids:Tensor, positions:Tensor, kv_lens:Tensor|None,
+                           start_pos:int|UOp, T_valid:int|UOp, max_kv_len:UOp|None, slot_id_uop:UOp|None,
+                           t_valid_t:Tensor|None) -> Tensor:
+    B, T, _ = (int(x.shape[0]), int(x.shape[1]), int(x.shape[2]))
+    assert not unwrap(self.config.ssm).kda, "AMD multi-slot GDN currently supports non-KDA GatedDeltaNet"
+    out_gate = self.attn_gate(x).reshape(B, T, self.num_v_heads, self.head_v_dim)
+    beta = self.ssm_beta(x).sigmoid().reshape(B, T, self.num_v_heads)
+    alpha_p = self.ssm_alpha(x)
+    g, a = (alpha_p.float() + self.ssm_dt["bias"]).reshape(B, T, self.num_v_heads, -1), self.ssm_a.reshape(self.num_v_heads, -1)
+    log_alpha = g.softplus() * a if (lb:=unwrap(self.config.ssm).gate_lower_bound) is None else (g * a.abs()).sigmoid() * lb
+
+    max_b = int(self.conv_state.shape[0])
+    tv_uop = T_valid if isinstance(T_valid, UOp) else UOp.const(int(T_valid))
+    conv_out = _run_kernel("amd_short_conv_slots", (B, T, self.conv_channels), x.device,
+                           self.conv_state, self.attn_qkv(x).float().contiguous(),
+                           self.ssm_conv1d["weight"].flatten(1).float().contiguous(), slot_ids, positions, tv_uop,
+                           batch=B, max_b=max_b, tokens=T, channels=self.conv_channels)
+    assert conv_out is not None
+    if T > 1 and t_valid_t is not None:
+      t_mask = Tensor.arange(T).reshape(1, T, 1) < t_valid_t.reshape(1, 1, 1)
+      beta = t_mask.where(beta, 0.0)
+      log_alpha = t_mask.unsqueeze(-1).where(log_alpha, 0.0)
+    q, k, v = conv_out.split([self.q_dim, self.q_dim, self.conv_channels - 2*self.q_dim], dim=-1)
+    q, k = (z.reshape(B, T, self.num_k_heads, self.head_k_dim) for z in (q, k))
+    rep = self.num_v_heads // self.num_k_heads
+    if getattr(self, "gdn_repeat_interleave", False):
+      q, k = ((z.rmsnorm(eps=1e-6/self.head_k_dim) / self.head_k_dim**0.5).repeat_interleave(rep, dim=2) for z in (q, k))
+    else:
+      q, k = ((z.rmsnorm(eps=1e-6/self.head_k_dim) / self.head_k_dim**0.5).repeat(1, 1, rep, 1) for z in (q, k))
+    v = v.reshape(B, T, self.num_v_heads, self.head_v_dim)
+    q, k, v, beta = (z.transpose(1, 2).float() for z in (q, k, v, beta))
+    q = q * self.head_k_dim**-0.5
+    alpha = log_alpha.transpose(1, 2).exp().contiguous().reshape(B, self.num_v_heads, T, 1)
+
+    state_dep = Tensor(self.recurrent_state.uop.after(conv_out.uop))
+    target = _amd_target(q.device)
+    assert target is not None
+    core_out = _run_kernel("amd_gated_delta_slots", (B, self.num_v_heads, T, self.head_v_dim), q.device,
+                           q.contiguous(), k.contiguous(), v.contiguous(), beta.contiguous(), alpha, state_dep,
+                           slot_ids, positions,
+                           batch=B, max_b=max_b, heads=self.num_v_heads, tokens=T, v_tiles=self.head_v_dim // 4,
+                           k_blks=self.head_k_dim // 32, alpha_k=1, arch=target[0])
+    assert core_out is not None
+    core = core_out.transpose(1, 2)
+    z = (self.ssm_norm(core) * (out_gate.silu() if unwrap(self.config.ssm).silu_gate else out_gate.sigmoid())).cast(x.dtype)
+    return self.ssm_out(z.reshape(B, T, -1))
+
   def _init_state(self, x):
     if not hasattr(self, "recurrent_state"):
+      b_alloc = int(getattr(self, "_max_batch", x.shape[0]))
       if kda:=unwrap(self.config.ssm).kda:
-        self.conv_states = [Tensor.zeros(x.shape[0], self.ssm_conv_kernel-1, d, device=x.device, axis=-1).clone() for d in self.qkv_dims]
-      else: self.conv_state = Tensor.zeros(x.shape[0], self.ssm_conv_kernel-1, self.conv_channels, device=x.device).clone()
-      self.recurrent_state = Tensor.zeros(x.shape[0], self.num_v_heads, self.head_v_dim, self.head_k_dim, device=x.device,
+        self.conv_states = [Tensor.zeros(b_alloc, self.ssm_conv_kernel-1, d, device=x.device, axis=-1).clone() for d in (self.q_dim, self.q_dim, self.conv_channels-2*self.q_dim)]
+      else: self.conv_state = Tensor.zeros(b_alloc, self.ssm_conv_kernel-1, self.conv_channels, device=x.device).clone()
+      self.recurrent_state = Tensor.zeros(b_alloc, self.num_v_heads, self.head_v_dim, self.head_k_dim, device=x.device,
                                           axis=1 if kda else None).clone()
 
 class Transformer:
@@ -1822,6 +1932,23 @@ class Transformer:
     self._full_kv_desc: list[tuple[int, int, int, int, int, int]] | None = None
     self._full_kv_tok_bytes: int = 0
     self.kv_block_toks: int = 1024
+    for b in self.blk:
+      b._max_batch = max_batch
+      b._kv_cache = kv_cache
+    self._amd_batched: bool = False
+    self._amd_device: str | None = None
+    self._amd_decode_states: dict[int, tuple] = {}
+    self._amd_prefill_states: dict[int, tuple] = {}
+    self._amd_gdn_groups: list[tuple[int, int, list[tuple[Tensor, int, bool]]]] | None = None
+    self._amd_full_blocks: list[TransformerBlock] | None = None
+    self._amd_stage_bytes: int = 0
+    self._amd_kv_stage: Tensor | None = None
+    self._amd_host_stage: Buffer | None = None
+    self._amd_host_stage_mv: memoryview | None = None
+    self._amd_kv_pack_jit: TinyJit | None = None
+    self._amd_kv_unpack_jit: TinyJit | None = None
+    self._amd_gdn_pack_jits: list[TinyJit] | None = None
+    self._amd_gdn_unpack_jits: list[TinyJit] | None = None
 
   def _forward_body(self, tokens:Tensor, start_pos:StartPos, capture_taps:bool=False, all_logits:bool=False,
                     taps_out_buf:Tensor|None=None) -> Tensor|tuple[Tensor, Tensor]:
@@ -1957,6 +2084,51 @@ class Transformer:
 
   def _ensure_snap_desc(self) -> None:
     if self._snap_desc is not None: return
+    if getattr(self, "_amd_batched", False):
+      assert self._amd_device is not None
+      full_blocks: list[TransformerBlock] = []
+      gdn_slices: list[tuple[Tensor, int, bool]] = []
+      ckpt_off = 0
+      full_tok_bytes = 0
+      for blk in self._all_exec_blocks():
+        if isinstance(blk, GatedDeltaNetBlock):
+          if hasattr(blk, "recurrent_state"):
+            st = blk.recurrent_state
+            nbytes = int(prod(st.shape[1:])) * st.dtype.itemsize
+            gdn_slices.append((st, nbytes, True))
+            ckpt_off += nbytes
+          if hasattr(blk, "conv_state"):
+            st = blk.conv_state
+            nbytes = int(prod(st.shape[1:])) * st.dtype.itemsize
+            gdn_slices.append((st, nbytes, False))
+            ckpt_off += nbytes
+        elif isinstance(blk, TransformerBlock) and hasattr(blk, "cache_kv") and blk.config.sliding_window == 0:
+          kv = blk.cache_kv
+          full_blocks.append(blk)
+          full_tok_bytes += 2 * int(kv.shape[2]) * int(kv.shape[4]) * kv.dtype.itemsize
+      self._snap_desc = []
+      self._snap_bytes = ckpt_off
+      self._swa_ckpt_kv = []
+      self._swa_ckpt_conv = []
+      self._swa_ckpt_bytes = ckpt_off
+      self._full_kv_desc = []
+      self._full_kv_tok_bytes = full_tok_bytes
+      self._amd_full_blocks = full_blocks
+      stage_bytes = max(full_tok_bytes * self.kv_block_toks, 32 * 1024 * 1024)
+      self._amd_stage_bytes = stage_bytes
+      groups: list[tuple[int, int, list[tuple[Tensor, int, bool]]]] = []
+      cur_off, cur_bytes, cur_list = 0, 0, []
+      for sl in gdn_slices:
+        if cur_list and cur_bytes + sl[1] > stage_bytes:
+          groups.append((cur_off, cur_bytes, cur_list))
+          cur_off += cur_bytes
+          cur_bytes, cur_list = 0, []
+        assert sl[1] <= stage_bytes, f"GDN slice {sl[1]} exceeds stage_bytes {stage_bytes}"
+        cur_list.append(sl)
+        cur_bytes += sl[1]
+      if cur_list: groups.append((cur_off, cur_bytes, cur_list))
+      self._amd_gdn_groups = groups
+      return
     desc: list[tuple[int, int, int, int, int]] = []
     swa_ckpt_kv: list[tuple[int, int, int, int, int, int, int, int, int]] = []
     swa_ckpt_conv: list[tuple[int, int, int, int, int]] = []
@@ -2016,23 +2188,140 @@ class Transformer:
     self._ensure_snap_desc()
     return self._full_kv_tok_bytes * self.kv_block_toks
 
-  def alloc_slot_snapshot(self) -> Tensor:
-    assert self._pos_buf is not None
+  def alloc_slot_snapshot(self):
     self._ensure_snap_desc()
+    if getattr(self, "_amd_batched", False): return bytearray(max(self._snap_bytes, 1))
+    assert self._pos_buf is not None
     return Tensor.zeros(max(self._snap_bytes, 1), dtype=dtypes.uint8, device=self._pos_buf.device).realize()
 
-  def alloc_swa_checkpoint(self) -> Tensor:
-    assert self._pos_buf is not None
+  def alloc_swa_checkpoint(self):
     self._ensure_snap_desc()
+    if getattr(self, "_amd_batched", False): return bytearray(max(self._swa_ckpt_bytes, 1))
+    assert self._pos_buf is not None
     return Tensor.zeros(max(self._swa_ckpt_bytes, 1), dtype=dtypes.uint8, device=self._pos_buf.device).realize()
 
-  def alloc_full_kv_block(self) -> Tensor:
-    assert self._pos_buf is not None
+  def alloc_full_kv_block(self):
     self._ensure_snap_desc()
+    if getattr(self, "_amd_batched", False): return bytearray(max(self._full_kv_tok_bytes * self.kv_block_toks, 1))
+    assert self._pos_buf is not None
     return Tensor.zeros(max(self._full_kv_tok_bytes * self.kv_block_toks, 1), dtype=dtypes.uint8, device=self._pos_buf.device).realize()
+
+  def _ensure_amd_stage(self) -> None:
+    if self._amd_kv_stage is not None: return
+    self._ensure_snap_desc()
+    assert self._amd_device is not None and self._amd_full_blocks is not None and self._amd_gdn_groups is not None
+    dev = self._amd_device
+    stage_bytes = self._amd_stage_bytes
+    stage_u32s = stage_bytes // 4
+    self._amd_kv_stage = Tensor.zeros(stage_u32s, dtype=dtypes.uint32, device=dev).realize()
+    try:
+      hb = Buffer(dev, stage_bytes, options=BufferSpec(host=True)).ensure_allocated()
+      hmv = hb.as_memoryview(allow_zero_copy=True)
+      if hmv.readonly: raise RuntimeError("host stage memoryview is readonly")
+      self._amd_host_stage, self._amd_host_stage_mv = hb, hmv
+    except Exception:
+      ba = bytearray(stage_bytes)
+      hmv = memoryview(ba)
+      self._amd_host_stage_ba = ba
+      self._amd_host_stage = Buffer("NPY", stage_bytes, opaque=hmv).ensure_allocated()
+      self._amd_host_stage_mv = hmv
+
+    kv_stage = self._amd_kv_stage
+    full_blocks = self._amd_full_blocks
+    max_tok_len = self.kv_block_toks
+
+    def _make_kv_jit(to_stage:int) -> TinyJit:
+      @TinyJit
+      def _fn(slot_uop:UOp, ts_uop:UOp, tl_uop:UOp) -> Tensor:
+        dummies: list[Tensor] = []
+        for li, blk in enumerate(full_blocks):
+          kv = blk.cache_kv
+          _, max_b, H_KV, N_phys, D = (int(d) for d in kv.shape)
+          d = _run_kernel("amd_kv_block_stage_copy", (1,), dev, kv_stage, kv, slot_uop, ts_uop, tl_uop,
+                          max_b=max_b, H_KV=H_KV, n_blks=N_phys // 32, d_blks=D // 64,
+                          stage_u32s=stage_u32s, layer_idx=li, max_tok_len=max_tok_len, to_stage=to_stage)
+          assert d is not None
+          dummies.append(d)
+        Tensor.realize(*dummies)
+        return dummies[-1]
+      return _fn
+
+    def _make_gdn_jit(slices:list[tuple[Tensor, int, bool]], to_stage:int) -> TinyJit:
+      @TinyJit
+      def _fn(slot_uop:UOp) -> Tensor:
+        dummies: list[Tensor] = []
+        u32_off = 0
+        for st, nbytes, is_4d in slices:
+          if is_4d:
+            mb, d1, d2, d3 = (int(x) for x in st.shape)
+            d = _run_kernel("amd_slot_slice_4d_stage_copy", (1,), dev, kv_stage, st, slot_uop,
+                            max_b=mb, d1=d1, d2=d2, d3=d3, stage_u32s=stage_u32s, stage_off=u32_off, to_stage=to_stage)
+          else:
+            mb, d1, d2 = (int(x) for x in st.shape)
+            d = _run_kernel("amd_slot_slice_3d_stage_copy", (1,), dev, kv_stage, st, slot_uop,
+                            max_b=mb, d1=d1, d2=d2, stage_u32s=stage_u32s, stage_off=u32_off, to_stage=to_stage)
+          assert d is not None
+          dummies.append(d)
+          u32_off += nbytes // 4
+        Tensor.realize(*dummies)
+        return dummies[-1]
+      return _fn
+
+    self._amd_kv_pack_jit = _make_kv_jit(1) if full_blocks else None
+    self._amd_kv_unpack_jit = _make_kv_jit(0) if full_blocks else None
+    self._amd_gdn_pack_jits = [_make_gdn_jit(grp[2], 1) for grp in self._amd_gdn_groups]
+    self._amd_gdn_unpack_jits = [_make_gdn_jit(grp[2], 0) for grp in self._amd_gdn_groups]
+
+  def _amd_copy_checkpoint(self, slot_id:int, swa_buf:bytearray, kv_blocks:list[tuple[int, int, bytearray]],
+                           to_ckpt:bool, skip_full_toks:int=0) -> None:
+    self._ensure_amd_stage()
+    assert (self._amd_device is not None and self._amd_kv_stage is not None and self._amd_host_stage is not None
+            and self._amd_host_stage_mv is not None and self._amd_gdn_groups is not None
+            and self._amd_gdn_pack_jits is not None and self._amd_gdn_unpack_jits is not None)
+    dev = Device[self._amd_device]
+    dev.synchronize()
+    v_slot = UOp.variable("ckpt_slot_id", 0, max(self.max_batch - 1, 1)).bind(int(slot_id))
+    kv_stage_buf = self._amd_kv_stage.uop.buffer
+    host_stage = self._amd_host_stage
+    host_mv = self._amd_host_stage_mv
+    swa_mv = memoryview(swa_buf)
+    for gi, (g_off, g_bytes, _) in enumerate(self._amd_gdn_groups):
+      if to_ckpt:
+        self._amd_gdn_pack_jits[gi](v_slot)
+        host_stage.copy_from(kv_stage_buf)
+        dev.synchronize()
+        swa_mv[g_off : g_off + g_bytes] = host_mv[:g_bytes]
+      else:
+        host_mv[:g_bytes] = swa_mv[g_off : g_off + g_bytes]
+        kv_stage_buf.copy_from(host_stage)
+        self._amd_gdn_unpack_jits[gi](v_slot)
+        dev.synchronize()
+    if kv_blocks and self._amd_kv_pack_jit is not None and self._amd_kv_unpack_jit is not None:
+      v_ts = UOp.variable("ckpt_tok_start", 0, self.max_context - 1)
+      v_tl = UOp.variable("ckpt_tok_len", 1, self.kv_block_toks)
+      for tok_start, tok_len, blk_buf in kv_blocks:
+        if not to_ckpt and tok_start + tok_len <= skip_full_toks: continue
+        assert 0 < tok_len <= self.kv_block_toks
+        nbytes = tok_len * self._full_kv_tok_bytes
+        blk_mv = memoryview(blk_buf)
+        ts_b, tl_b = v_ts.bind(int(tok_start)), v_tl.bind(int(tok_len))
+        if to_ckpt:
+          self._amd_kv_pack_jit(v_slot, ts_b, tl_b)
+          host_stage.copy_from(kv_stage_buf)
+          dev.synchronize()
+          blk_mv[:nbytes] = host_mv[:nbytes]
+        else:
+          host_mv[:nbytes] = blk_mv[:nbytes]
+          kv_stage_buf.copy_from(host_stage)
+          self._amd_kv_unpack_jit(v_slot, ts_b, tl_b)
+          dev.synchronize()
+    dev.synchronize()
 
   def _copy_checkpoint(self, slot_id:int, swa_buf:Tensor, kv_blocks:list[tuple[int, int, Tensor]],
                        to_ckpt:bool, skip_full_toks:int=0, swa_pos:int|None=None) -> None:
+    if getattr(self, "_amd_batched", False):
+      self._amd_copy_checkpoint(slot_id, swa_buf, kv_blocks, to_ckpt, skip_full_toks=skip_full_toks)  # type: ignore[arg-type]
+      return
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
     assert self._pos_buf is not None
@@ -2279,10 +2568,173 @@ class Transformer:
       self._verify_states[key] = st
     return st
 
+  def prepare_amd_batched(self, device:str) -> None:
+    assert self.kv_cache == "fp8", f"AMD batched serving requires --kv_cache fp8, got {self.kv_cache!r}"
+    self._amd_batched = True
+    self._amd_device = device
+    for b in self.blk:
+      b._max_batch = self.max_batch
+      b._kv_cache = self.kv_cache
+    dummy = Tensor.zeros(1, 1, self.config.dim, dtype=dtypes.float32, device=device)
+    to_realize: list[Tensor] = []
+    for b in self.blk:
+      b._init_state(dummy)
+      if hasattr(b, "cache_kv"): to_realize.append(b.cache_kv)
+      if hasattr(b, "freqs_cis"): to_realize.append(b.freqs_cis)
+      if hasattr(b, "conv_state"): to_realize.append(b.conv_state)
+      if hasattr(b, "recurrent_state"): to_realize.append(b.recurrent_state)
+    if to_realize: Tensor.realize(*to_realize)
+    self._snap_desc = None
+    self._ensure_snap_desc()
+
+  def _forward_amd_decode_logits(self, tok_cpu:Tensor, slot_cpu:Tensor, pos_cpu:Tensor, kvlen_cpu:Tensor, max_kv_len:UOp) -> Tensor:
+    dev = self._amd_device
+    assert dev is not None
+    tok = tok_cpu.to(dev)
+    slot_ids = slot_cpu.to(dev)
+    positions = pos_cpu.to(dev)
+    kv_lens = kvlen_cpu.to(dev)
+    x = self.token_embd(tok)
+    if hasattr(self, "token_embd_norm"): x = self.token_embd_norm(x)
+    for blk in self.blk:
+      x = blk.forward_amd_slots(x, slot_ids, positions, kv_lens, 0, 1, max_kv_len, None, None)
+    return self.output(self.output_norm(x))[:, -1].float().to("CPU").contiguous()
+
+  def _forward_amd_prefill_logits(self, tok_cpu:Tensor, slot_cpu:Tensor, pos_cpu:Tensor, nt_cpu:Tensor,
+                                  sp_uop:UOp, tv_uop:UOp, sid_uop:UOp) -> Tensor:
+    dev = self._amd_device
+    assert dev is not None
+    tok = tok_cpu.to(dev)
+    slot_ids = slot_cpu.to(dev)
+    positions = pos_cpu.to(dev)
+    t_valid_t = nt_cpu.to(dev)
+    x = self.token_embd(tok)
+    if hasattr(self, "token_embd_norm"): x = self.token_embd_norm(x)
+    for blk in self.blk:
+      x = blk.forward_amd_slots(x, slot_ids, positions, None, sp_uop, tv_uop, None, sid_uop, t_valid_t)
+    t_last = (t_valid_t - 1).reshape(1)
+    x_last = x[:, t_last]
+    return self.output(self.output_norm(x_last))[:, -1].float().to("CPU").contiguous()
+
+  def _ensure_amd_decode_state(self, B:int):
+    st = self._amd_decode_states.get(B)
+    if st is None:
+      tok_cpu = Tensor.zeros(B, 1, dtype=dtypes.int32, device="CPU").realize()
+      slot_cpu = Tensor.zeros(B, dtype=dtypes.int32, device="CPU").realize()
+      pos_cpu = Tensor.zeros(B, dtype=dtypes.int32, device="CPU").realize()
+      kvlen_cpu = Tensor.zeros(B, dtype=dtypes.int32, device="CPU").realize()
+      views = tuple(np.frombuffer(t.uop.buffer.as_memoryview(allow_zero_copy=True), dtype=np.int32)
+                    for t in (tok_cpu, slot_cpu, pos_cpu, kvlen_cpu))
+      jit_fn = TinyJit(self._forward_amd_decode_logits)
+      st = (jit_fn, tok_cpu, slot_cpu, pos_cpu, kvlen_cpu, *views)
+      self._amd_decode_states[B] = st
+    return st
+
+  def _ensure_amd_prefill_state(self, chunk_size:int):
+    st = self._amd_prefill_states.get(chunk_size)
+    if st is None:
+      tok_cpu = Tensor.zeros(1, chunk_size, dtype=dtypes.int32, device="CPU").realize()
+      slot_cpu = Tensor.zeros(1, dtype=dtypes.int32, device="CPU").realize()
+      pos_cpu = Tensor.zeros(1, dtype=dtypes.int32, device="CPU").realize()
+      nt_cpu = Tensor.zeros(1, dtype=dtypes.int32, device="CPU").realize()
+      views = tuple(np.frombuffer(t.uop.buffer.as_memoryview(allow_zero_copy=True), dtype=np.int32)
+                    for t in (tok_cpu, slot_cpu, pos_cpu, nt_cpu))
+      jit_fn = TinyJit(self._forward_amd_prefill_logits)
+      st = (jit_fn, tok_cpu, slot_cpu, pos_cpu, nt_cpu, *views)
+      self._amd_prefill_states[chunk_size] = st
+    return st
+
+  def _sample_from_logits_row(self, logits_row:np.ndarray, temperature:float, seed:int|None=None,
+                              sampler:dict|None=None) -> int:
+    if sampler is not None:
+      return sample_token(logits_row, temperature=float(sampler.get("temperature", temperature)),
+                          top_k=int(sampler.get("top_k", 0)), top_p=float(sampler.get("top_p", 1.0)),
+                          min_p=float(sampler.get("min_p", 0.0)),
+                          presence_penalty=float(sampler.get("presence_penalty", 0.0)),
+                          seen_tokens=sampler.get("seen_tokens"), rng=sampler.get("rng"))
+    rng = np.random.default_rng(seed) if seed is not None else None
+    return sample_token(logits_row, temperature=float(temperature), rng=rng)
+
+  def _amd_prefill_slot(self, tokens:list[int], start_pos:int, slot_id:int, temperature:float=1.0,
+                        chunk_size:int|None=None, cut_points:list[int]|None=None,
+                        on_cut:Callable[[int], None]|None=None, seed:int|None=None,
+                        end_pos:int|None=None, sampler:dict|None=None) -> int:
+    stop_pos = len(tokens) if end_pos is None else min(int(end_pos), len(tokens))
+    assert 0 <= start_pos < stop_pos <= len(tokens)
+    cs = int(chunk_size or self.prefill_chunk or getenv("AMD_PREFILL_CHUNK", 256))
+    cs = max(32, (cs // 32) * 32)
+    cs_small = 64 if cs > 64 else 0
+    cs_tiny = 32 if cs > 32 else 0
+    cuts = sorted(c for c in set(cut_points or ()) if start_pos < c <= stop_pos)
+    cut_idx = 0
+    sp = start_pos
+    last_logits_t: Tensor | None = None
+    v_sp = UOp.variable("amd_pf_sp", 0, self.max_context - 1)
+    v_sid = UOp.variable("amd_pf_sid", 0, max(self.max_batch - 1, 1))
+    while sp < stop_pos:
+      next_stop = cuts[cut_idx] if cut_idx < len(cuts) else stop_pos
+      rem = next_stop - sp
+      if rem == 1 and next_stop == len(tokens):
+        return self.decode_step_slots([slot_id], [tokens[sp]], [sp], [temperature],
+                                      seeds=[seed] if seed is not None else None,
+                                      samplers=[sampler] if sampler is not None else None)[0]
+      if rem == 1:
+        _ = self.decode_step_slots([slot_id], [tokens[sp]], [sp], [0.0])
+        sp += 1
+      else:
+        if cs_tiny > 0 and rem <= cs_tiny: cs_use = cs_tiny
+        elif cs_small > 0 and rem <= cs_small: cs_use = cs_small
+        else: cs_use = cs
+        nt = min(cs_use, rem)
+        jit_fn, tok_cpu, slot_cpu, pos_cpu, nt_cpu, v_tok, v_slot, v_pos, v_nt = self._ensure_amd_prefill_state(cs_use)
+        v_tok[:nt] = tokens[sp : sp + nt]
+        if nt < cs_use: v_tok[nt:] = 0
+        v_slot[0] = int(slot_id)
+        v_pos[0] = int(sp)
+        v_nt[0] = int(nt)
+        v_tv = UOp.variable(f"amd_pf_nt_{cs_use}", 1, cs_use).bind(nt)
+        last_logits_t = jit_fn(tok_cpu, slot_cpu, pos_cpu, nt_cpu, v_sp.bind(sp), v_tv, v_sid.bind(slot_id)).realize()
+        assert self._amd_device is not None
+        Device[self._amd_device].synchronize()
+        sp += nt
+      if cut_idx < len(cuts) and sp == cuts[cut_idx]:
+        if on_cut is not None and sp < len(tokens): on_cut(sp)
+        cut_idx += 1
+    if stop_pos < len(tokens): return -1
+    assert last_logits_t is not None
+    logits_np = np.frombuffer(last_logits_t.uop.buffer.as_memoryview(allow_zero_copy=True), dtype=np.float32)
+    return self._sample_from_logits_row(logits_np, temperature, seed=seed, sampler=sampler)
+
+  def _amd_decode_step_slots(self, slot_ids:list[int], tok_vals:list[int], positions:list[int], temps:list[float],
+                             seeds:list[int]|None=None, samplers:list[dict]|None=None) -> list[int]:
+    B_use = len(slot_ids)
+    assert 1 <= B_use <= self.max_batch
+    jit_fn, tok_cpu, slot_cpu, pos_cpu, kvlen_cpu, v_tok, v_slot, v_pos, v_kvl = self._ensure_amd_decode_state(B_use)
+    for bi in range(B_use):
+      v_tok[bi] = int(tok_vals[bi])
+      v_slot[bi] = int(slot_ids[bi])
+      v_pos[bi] = int(positions[bi])
+      v_kvl[bi] = int(positions[bi]) + 1
+    max_kv = max(int(p) for p in positions) + 1
+    v_mkvl = UOp.variable("amd_dec_max_kv", 1, self.max_context).bind(max_kv)
+    logits_t = jit_fn(tok_cpu, slot_cpu, pos_cpu, kvlen_cpu, v_mkvl).realize()
+    assert self._amd_device is not None
+    Device[self._amd_device].synchronize()
+    logits_np = np.frombuffer(logits_t.uop.buffer.as_memoryview(allow_zero_copy=True), dtype=np.float32).reshape(B_use, -1)
+    out: list[int] = []
+    for bi in range(B_use):
+      sd = seeds[bi] if (seeds is not None and bi < len(seeds)) else None
+      smp = samplers[bi] if (samplers is not None and bi < len(samplers)) else None
+      out.append(self._sample_from_logits_row(logits_np[bi], float(temps[bi]), seed=sd, sampler=smp))
+    return out
+
   def prefill_slot(self, tokens:list[int], start_pos:int, slot_id:int, temperature:float=1.0, chunk_size:int|None=None,
                    cut_points:list[int]|None=None, on_cut:Callable[[int], None]|None=None,
                    on_taps:Callable[[Tensor, int, int], None]|None=None, seed:int|None=None,
-                   end_pos:int|None=None) -> int:
+                   end_pos:int|None=None, sampler:dict|None=None) -> int:
+    if getattr(self, "_amd_batched", False):
+      return self._amd_prefill_slot(tokens, start_pos, slot_id, temperature=temperature, chunk_size=chunk_size,
+                                    cut_points=cut_points, on_cut=on_cut, seed=seed, end_pos=end_pos, sampler=sampler)
     import ctypes
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
@@ -2350,7 +2802,9 @@ class Transformer:
     return int(last_h_out[0])
 
   def decode_step_slots(self, slot_ids:list[int], tok_vals:list[int], positions:list[int], temps:list[float],
-                        seeds:list[int]|None=None) -> list[int]:
+                        seeds:list[int]|None=None, samplers:list[dict]|None=None) -> list[int]:
+    if getattr(self, "_amd_batched", False):
+      return self._amd_decode_step_slots(slot_ids, tok_vals, positions, temps, seeds=seeds, samplers=samplers)
     assert self._pos_buf is not None and 1 <= len(slot_ids) <= self.max_batch
     self._write_seeds(slot_ids, seeds)
     B_use = len(slot_ids)
@@ -2415,6 +2869,20 @@ class Transformer:
     return [[int(h_out[bi * stride_out + k]) for k in range(stride_out)] for bi in range(B_use)], taps_buf
 
   def warmup_batched(self, chunk_size:int|None=None):
+    if getattr(self, "_amd_batched", False):
+      cs = int(chunk_size or self.prefill_chunk or getenv("AMD_PREFILL_CHUNK", 256))
+      cs = max(32, (cs // 32) * 32)
+      for n_len in sorted({l for l in (min(cs, 65), 33, 2) if l <= cs}, reverse=True):
+        for _ in range(2): self.prefill_slot([0] * n_len, 0, 0, temperature=0.0, chunk_size=cs)
+      for b_sz in range(1, self.max_batch + 1):
+        bs = list(range(b_sz))
+        for _ in range(2): self.decode_step_slots(bs, [0] * b_sz, [0] * b_sz, [0.0] * b_sz)
+      swa = self.alloc_swa_checkpoint()
+      kv = self.alloc_full_kv_block() if self.full_kv_block_bytes > 0 else None
+      for _ in range(2):
+        self.save_checkpoint(0, swa, [(0, 1, kv)] if kv is not None else [], swa_pos=1)
+        self.restore_checkpoint(0, swa, [(0, 1, kv)] if kv is not None else [], swa_pos=1)
+      return
     cs = chunk_size or getenv("CUDA_PREFILL_CHUNK", 1024)
     cs_small = getenv("CUDA_PREFILL_CHUNK_SMALL", 256)
     cs_tiny = getenv("CUDA_PREFILL_CHUNK_TINY", 64)
@@ -2657,6 +3125,8 @@ class Transformer:
     if shard == 1 and cuda_custom_kernels_supported(devices[0]):
       if getenv("CUDA_FP8_WEIGHTS", 1): model.quantize_cuda_fp8_weights(devices[0])
       model.prepare_cuda_fast_path(devices[0])
+    elif shard == 1 and amd_custom_kernels_supported(devices[0]) and (max_batch > 1 or kv_cache == "fp8"):
+      model.prepare_amd_batched(devices[0])
     return model, kv
 
   def apply_lora(self, lora_path:str|pathlib.Path, device:str):
@@ -3129,6 +3599,8 @@ class Transformer:
         mm.close()
         f.close()
 
+    if shard == 1 and amd_custom_kernels_supported(dev) and (max_batch > 1 or kv_cache == "fp8"):
+      model.prepare_amd_batched(dev)
     gen_cfg_path = path / "generation_config.json"
     if gen_cfg_path.exists(): cfg["_generation_config"] = json.loads(gen_cfg_path.read_text())
     return model, cfg
@@ -3152,6 +3624,31 @@ class Transformer:
                top_k:int=0, top_p:float=1.0, min_p:float=0.0, presence_penalty:float=0.0,
                seed:int|None=None, thinking_token_budget:int|None=None,
                think_start_id:int|None=None, think_end_id:int|None=None, in_thinking:bool=False):
+    if getattr(self, "_amd_batched", False):
+      rng = np.random.default_rng(seed) if seed is not None else None
+      seen_tokens: set[int] = set()
+      thinking = bool(in_thinking)
+      think_count = 0
+      budget = int(thinking_token_budget) if (thinking_token_budget is not None and int(thinking_token_budget) >= 0) else None
+      smp = {"temperature": temperature, "top_k": top_k, "top_p": top_p, "min_p": min_p,
+             "presence_penalty": presence_penalty, "seen_tokens": seen_tokens, "rng": rng}
+      start_pos = self.get_start_pos(tokens)
+      next_tok = self.prefill_slot(tokens, start_pos, 0, temperature=temperature, chunk_size=chunk_size, sampler=smp)
+      while len(tokens) < self.max_context:
+        if thinking and budget is not None and think_count >= budget and think_end_id is not None:
+          next_tok = int(think_end_id)
+          thinking = False
+        else:
+          if think_start_id is not None and next_tok == think_start_id: thinking = True
+          elif think_end_id is not None and next_tok == think_end_id: thinking = False
+          elif thinking: think_count += 1
+        seen_tokens.add(next_tok)
+        tokens.append(next_tok)
+        self._cached_tokens = tokens[:-1]
+        yield next_tok
+        if len(tokens) >= self.max_context: break
+        next_tok = self.decode_step_slots([0], [next_tok], [len(tokens) - 1], [temperature], samplers=[smp])[0]
+      return
     amd_ok = amd_custom_kernels_supported(self.token_embd.weight.device)
     if chunk_size is None:
       if self._pos_buf is not None and self.config.num_experts >= 64: chunk_size = getenv("CUDA_PREFILL_CHUNK", 1024)
