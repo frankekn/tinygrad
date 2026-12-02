@@ -208,7 +208,8 @@ class SlotState:
 class _PrefillJob:
   def __init__(self, slot:SlotState, req:Request, reusable:int, restore_cp:typing.Any, need_snap_restore:bool,
                cuts:list[int], on_cut:typing.Callable[[int], None]|None, on_taps:typing.Any,
-               cur_parent:list[typing.Any], cut_save_dt:list[float], mode_str:str, t_admit0:float, restore_dt:float):
+               cur_parent:list[typing.Any], cut_save_dt:list[float], mode_str:str, t_admit0:float, restore_dt:float,
+               sched_bins:int=5):
     self.slot = slot
     self.req = req
     self.reusable = reusable
@@ -227,7 +228,7 @@ class _PrefillJob:
     self.stall_slot_s: float = 0.0
     self.block_wall_s: float = 0.0
     self.uncontested_wall_s: float = 0.0
-    self.active_slot_s: list[float] = [0.0] * 5
+    self.active_slot_s: list[float] = [0.0] * sched_bins
 
 def _lcp(a:list[int], b:list[int]) -> int:
   n = min(len(a), len(b))
@@ -551,7 +552,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self._m_prefix_cache_hits = 0
     self._m_prefix_cache_live_hits = 0
     self._m_prefix_cache_misses = 0
-    self._m_sched_active_slot_s = [0.0] * 5
+    self._sched_bins = max(5, int(getattr(model, "max_batch", 1)) + 1)
+    self._m_sched_active_slot_s = [0.0] * self._sched_bins
     self._m_sched_prefill_stall_slot_s = 0.0
     self._m_sched_prefill_block_wall_s = 0.0
     self._m_sched_prefill_uncontested_wall_s = 0.0
@@ -561,9 +563,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self._m_sched_prefill_small_calls = 0
     self._m_sched_prefill_large_s = 0.0
     self._m_sched_prefill_large_calls = 0
-    self._m_sched_dec_wall_s = [0.0] * 5
-    self._m_sched_dec_steps = [0] * 5
-    self._m_sched_dec_accepted = [0] * 5
+    self._m_sched_dec_wall_s = [0.0] * self._sched_bins
+    self._m_sched_dec_steps = [0] * self._sched_bins
+    self._m_sched_dec_accepted = [0] * self._sched_bins
     self._m_sched_idle_gap_slot_s = 0.0
     super().__init__(server_address, Handler)
 
@@ -603,11 +605,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       f"tinygrad:prefix_cache_hits_total {pch}",
       f"tinygrad:prefix_cache_live_hits_total {pclh}",
       f"tinygrad:prefix_cache_misses_total {pcm}",
-      f"tinygrad:sched_active_slot_seconds_0 {s_act[0]:.6f}",
-      f"tinygrad:sched_active_slot_seconds_1 {s_act[1]:.6f}",
-      f"tinygrad:sched_active_slot_seconds_2 {s_act[2]:.6f}",
-      f"tinygrad:sched_active_slot_seconds_3 {s_act[3]:.6f}",
-      f"tinygrad:sched_active_slot_seconds_4 {s_act[4]:.6f}",
+      *[f"tinygrad:sched_active_slot_seconds_{bi} {s_act[bi]:.6f}" for bi in range(len(s_act))],
       f"tinygrad:sched_prefill_stall_slot_seconds {s_pf_stall:.6f}",
       f"tinygrad:sched_prefill_block_wall_seconds {s_pf_blk:.6f}",
       f"tinygrad:sched_prefill_uncontested_wall_seconds {s_pf_unc:.6f}",
@@ -617,18 +615,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       f"tinygrad:sched_prefill_small_calls {s_pf_sm_c}",
       f"tinygrad:sched_prefill_large_seconds {s_pf_lg_s:.6f}",
       f"tinygrad:sched_prefill_large_calls {s_pf_lg_c}",
-      f"tinygrad:sched_dec_wall_seconds_1 {s_dec_w[1]:.6f}",
-      f"tinygrad:sched_dec_wall_seconds_2 {s_dec_w[2]:.6f}",
-      f"tinygrad:sched_dec_wall_seconds_3 {s_dec_w[3]:.6f}",
-      f"tinygrad:sched_dec_wall_seconds_4 {s_dec_w[4]:.6f}",
-      f"tinygrad:sched_dec_steps_1 {s_dec_st[1]}",
-      f"tinygrad:sched_dec_steps_2 {s_dec_st[2]}",
-      f"tinygrad:sched_dec_steps_3 {s_dec_st[3]}",
-      f"tinygrad:sched_dec_steps_4 {s_dec_st[4]}",
-      f"tinygrad:sched_dec_accepted_1 {s_dec_ac[1]}",
-      f"tinygrad:sched_dec_accepted_2 {s_dec_ac[2]}",
-      f"tinygrad:sched_dec_accepted_3 {s_dec_ac[3]}",
-      f"tinygrad:sched_dec_accepted_4 {s_dec_ac[4]}",
+      *[f"tinygrad:sched_dec_wall_seconds_{bi} {s_dec_w[bi]:.6f}" for bi in range(1, len(s_dec_w))],
+      *[f"tinygrad:sched_dec_steps_{bi} {s_dec_st[bi]}" for bi in range(1, len(s_dec_st))],
+      *[f"tinygrad:sched_dec_accepted_{bi} {s_dec_ac[bi]}" for bi in range(1, len(s_dec_ac))],
       f"tinygrad:sched_idle_gap_slot_seconds {s_idle_gap:.6f}",
       f"llamacpp:prompt_tokens_total {pt}",
       f"llamacpp:prompt_tokens_cached_total {ct}",
@@ -820,9 +809,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             req.out.put(None)
             continue
           pf_job = _PrefillJob(s, req, reusable, restore_cp, need_snap_restore, cuts, on_cut_fn, on_taps,
-                               cur_parent, cut_save_dt, mode_str, t_admit0, restore_dt)
+                               cur_parent, cut_save_dt, mode_str, t_admit0, restore_dt, sched_bins=self._sched_bins)
           n_act_r = len(active)
-          pf_job.active_slot_s[min(n_act_r, 4)] += restore_dt
+          pf_job.active_slot_s[min(n_act_r, self._sched_bins - 1)] += restore_dt
           if n_act_r > 0:
             pf_job.stall_slot_s += restore_dt * n_act_r
             pf_job.block_wall_s += restore_dt
@@ -854,7 +843,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           pf_job.pf_dt += chunk_dt
           pf_job.sp = step_end
           n_act_c = len(active)
-          pf_job.active_slot_s[min(n_act_c, 4)] += chunk_dt
+          pf_job.active_slot_s[min(n_act_c, self._sched_bins - 1)] += chunk_dt
           if n_act_c > 0:
             pf_job.stall_slot_s += chunk_dt * n_act_c
             pf_job.block_wall_s += chunk_dt
@@ -886,7 +875,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             save_dt += time.perf_counter() - t_sv0
             s.snap_tokens = list(req.ids)
           end_sv_dt = time.perf_counter() - t_end_sv0
-          pf_job.active_slot_s[min(n_act_c, 4)] += end_sv_dt
+          pf_job.active_slot_s[min(n_act_c, self._sched_bins - 1)] += end_sv_dt
           if n_act_c > 0:
             pf_job.stall_slot_s += end_sv_dt * n_act_c
             pf_job.block_wall_s += end_sv_dt
@@ -905,7 +894,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           self._m_prefill_calls += 1
           self._m_n_tokens_max = max(self._m_n_tokens_max, L)
           self._m_processing += 1
-          for bi in range(5): self._m_sched_active_slot_s[bi] += pf_job.active_slot_s[bi]
+          for bi in range(self._sched_bins): self._m_sched_active_slot_s[bi] += pf_job.active_slot_s[bi]
           self._m_sched_prefill_stall_slot_s += pf_job.stall_slot_s
           self._m_sched_prefill_block_wall_s += pf_job.block_wall_s
           self._m_sched_prefill_uncontested_wall_s += pf_job.uncontested_wall_s
@@ -990,7 +979,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             s.cached_tokens, s.snap_tokens, s.pos = [], [], 0
             self.drafter.reset_slot(s.slot_id)
           continue
-        b_idx = min(len(active), 4)
+        b_idx = min(len(active), self._sched_bins - 1)
         tot_nk = sum(n_keeps)
         with self._metrics_lock:
           self._m_decode_steps += 1
@@ -1049,7 +1038,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             self._finish_slot(s, reason="stop", finished=False)
           s.cached_tokens, s.snap_tokens, s.pos = [], [], 0
         continue
-      b_idx = min(len(active), 4)
+      b_idx = min(len(active), self._sched_bins - 1)
       with self._metrics_lock:
         self._m_decode_steps += 1
         self._m_decode_slot_steps += len(active)

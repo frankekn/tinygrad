@@ -2233,7 +2233,7 @@ class Transformer:
       cand_ids_buf = Tensor.zeros(B_use, cand_depth, 16, dtype=dtypes.int32, device=dev).realize() if need_cand else None
       cand_probs_buf = Tensor.zeros(B_use, cand_depth, 16, dtype=dtypes.float32, device=dev).realize() if need_cand else None
       h_tok = (ctypes.c_int32 * (B_use * T_ver))()
-      h_pos = (ctypes.c_int32 * 16)()
+      h_pos = (ctypes.c_int32 * max(16, 4 + 2 * B_use))()
       h_temp = (ctypes.c_float * B_use)()
       h_out = (ctypes.c_int32 * out_elems)()
       @TinyJit
@@ -2681,7 +2681,7 @@ class Transformer:
   def prepare_cuda_fast_path(self, device:str):
     use_rel = self.config.rel_attn is not None and getenv("CUDA_FUSED_REL_ATTN", 1)
     if use_rel:
-      self._pos_buf = Tensor.zeros(16, dtype=dtypes.int32, device=device).realize()
+      self._pos_buf = Tensor.zeros(max(16, 4 + 2 * max(self.max_batch, 1)), dtype=dtypes.int32, device=device).realize()
       self._seed_buf = Tensor.zeros(max(self.max_batch, 1) * 2, dtype=dtypes.int32, device=device).realize()
     for blk in self.blk:
       blk._max_batch = self.max_batch

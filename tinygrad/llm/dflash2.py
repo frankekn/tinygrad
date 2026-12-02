@@ -932,7 +932,7 @@ class DFlash2Drafter:
     t4 = time.perf_counter() if (profile or want_adapt) else 0.0
     if want_adapt and not all_hit and max(anchors) < 4096:
       dt_base = (t4 - t_s0) * 1e3 - kv_ms
-      if 10.0 <= dt_base <= 250.0:
+      if 10.0 <= dt_base <= 500.0:
         step_ms_map[t_ver] = 0.85 * step_ms_map[t_ver] + 0.15 * dt_base
     prof = None
     if profile:
@@ -1013,7 +1013,7 @@ class DFlash2Drafter:
           v_samples.append((time.perf_counter() - t_v0) * 1e3)
         v_samples.sort()
         tot_ms = dr_ms + v_samples[1]
-        if 10.0 <= tot_ms <= 250.0: cal_map[t_v] = round(tot_ms, 1)
+        if 10.0 <= tot_ms <= 500.0: cal_map[t_v] = round(tot_ms, 1)
       if len(cal_map) == 3:
         self._step_ms_by_b[b_sz] = cal_map
     for s in range(self.max_batch):

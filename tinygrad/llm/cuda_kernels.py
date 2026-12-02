@@ -688,13 +688,13 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   constexpr int ROW_U4 = I / 8;
   constexpr int X_SHARE = {x_share};
 
-  int r = blockIdx.y;
+  int r = blockIdx.x;
   {pb_guard}
   int eid = sel[r];
   if ((unsigned int)eid >= {E}u) return;
   int warp_id = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
-  int o0 = (blockIdx.x * 4 + warp_id) * 2;
+  int o0 = (blockIdx.y * 4 + warp_id) * 2;
   int o1 = o0 + 1;
   if (o0 >= O) return;
   bool has1 = (o1 < O);
@@ -750,8 +750,8 @@ def cuda_moe_bf16_gemv(w_buf:Tensor, native_dt:DType, x:Tensor, sel:Tensor, E:in
 
   def fxn(*uops:UOp) -> UOp:
     lidx = UOp.special(128, "lidx0")
-    gidx0 = UOp.special(g0, "gidx0")
-    gidx1 = UOp.special(R, "gidx1")
+    gidx0 = UOp.special(R, "gidx0")
+    gidx1 = UOp.special(g0, "gidx1")
     sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1,
                     arg=KernelInfo(name=name, estimates=est))
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
@@ -6943,8 +6943,9 @@ class CUDAGraphRunner:
     self.device, self.B = device, B
     self.dev = Device[device]
     self.stream = self.dev.streams[0]
+    pos_n = max(16, 4 + 2 * B)
     self.tok_buf = Tensor.zeros(B, 1, dtype=dtypes.int32, device=device).realize()
-    self.pos_buf = pos_buf if pos_buf is not None else Tensor.zeros(16, dtype=dtypes.int32, device=device).realize()
+    self.pos_buf = pos_buf if pos_buf is not None else Tensor.zeros(pos_n, dtype=dtypes.int32, device=device).realize()
     self.temp_buf = Tensor.zeros(B, dtype=dtypes.float32, device=device).realize()
     self.out_buf = Tensor.zeros(B, 1, dtype=dtypes.int32, device=device).realize()
     self.gexec: cuda.CUgraphExec | None = None
@@ -6953,7 +6954,7 @@ class CUDAGraphRunner:
     self.step_mem_used = 0
     self.rng_step = 0
     self._h_tok = (ctypes.c_int32 * B)()
-    self._h_pos = (ctypes.c_int32 * 16)()
+    self._h_pos = (ctypes.c_int32 * pos_n)()
     self._h_temp = (ctypes.c_float * B)()
     self._h_out = (ctypes.c_int32 * B)()
 
