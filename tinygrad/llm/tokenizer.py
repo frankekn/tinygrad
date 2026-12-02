@@ -63,13 +63,14 @@ class SimpleTokenizer:
     path = pathlib.Path(path)
     cfg, tok = (json.loads((path / name).read_text()) for name in ("config.json", "tokenizer.json"))
     tok_cfg = json.loads((path / "tokenizer_config.json").read_text()) if (path / "tokenizer_config.json").exists() else {}
+    gen_cfg = json.loads((path / "generation_config.json").read_text()) if (path / "generation_config.json").exists() else {}
     added = {t["content"]: t["id"] for t in tok.get("added_tokens", [])}
     vocab = tok["model"]["vocab"]
-    eos = cfg.get("eos_token_id", 0)
+    eos = gen_cfg.get("eos_token_id", cfg.get("text_config", cfg).get("eos_token_id", 0))
     eos = eos if isinstance(eos, list) else [eos]
     return SimpleTokenizer({t: i for t, i in vocab.items() if t not in added}, added, preset,
-      bos_id=vocab.get(tok_cfg.get("bos_token")), eos_id=eos[0],
-      eot_id=eos[1] if len(eos) > 1 else None, eom_id=eos[2] if len(eos) > 2 else None,
+      bos_id=vocab.get(tok_cfg.get("bos_token")), add_bos=bool(tok_cfg.get("add_bos_token", False)),
+      eos_id=eos[0], eot_id=eos[1] if len(eos) > 1 else None, eom_id=eos[2] if len(eos) > 2 else None,
       chat_template=template.read_text() if (template:=path / "chat_template.jinja").exists() else tok_cfg.get("chat_template"))
 
   def _encode_word(self, word:bytes) -> list[int]:

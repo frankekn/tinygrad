@@ -45,7 +45,9 @@ def parse_tool_call(s:str) -> tuple[str, typing.Any]|None:
 def normalize_messages(messages:list[dict], is_inkling:bool=False) -> None:
   # chat templates expect tool_call arguments as dicts (OpenAI clients send JSON strings)
   for m in messages:
-    if is_inkling and m.get("role") == "developer": m["role"] = "system"
+    if m.get("role") == "developer": m["role"] = "system"
+    if not m.get("reasoning_content") and isinstance(m.get("reasoning"), str):
+      m["reasoning_content"] = m["reasoning"]
     for tc in m.get("tool_calls") or []:
       if "function" in tc:
         args = tc["function"].get("arguments")
@@ -182,8 +184,12 @@ class InklingStreamRouter:
         return
 
 class Request:
-  def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0, log_prefix:str=""):
+  def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0,
+               log_prefix:str="", top_p:float=1.0, top_k:int=0, min_p:float=0.0, presence_penalty:float=0.0,
+               seed:int|None=None, thinking_token_budget:int|None=None, in_thinking:bool=False):
     self.ids, self.disconnected, self.max_tokens, self.temperature, self.log_prefix = ids, disconnected, max_tokens, temperature, log_prefix
+    self.top_p, self.top_k, self.min_p, self.presence_penalty, self.seed = top_p, top_k, min_p, presence_penalty, seed
+    self.thinking_token_budget, self.in_thinking = thinking_token_budget, in_thinking
     self.finish_reason = "stop"
     self.cached_tokens = 0
     self.error: Exception|None = None
@@ -483,8 +489,19 @@ class Handler(VizHandler):
     if self.path == "/v1/chat/completions":
       # render and tokenize
       normalize_messages(body["messages"], is_inkling=self.server.is_inkling)
-      render_kw: dict[str, typing.Any] = dict(messages=body["messages"], tools=body.get("tools"), add_generation_prompt=True, preserve_thinking=True)
-      if body.get("reasoning_effort") is not None: render_kw["reasoning_effort"] = body["reasoning_effort"]
+      ct_kwargs = body.get("chat_template_kwargs") or {}
+      preserve_thinking = ct_kwargs.get("preserve_thinking", True)
+      render_kw: dict[str, typing.Any] = dict(messages=body["messages"], tools=body.get("tools"),
+                                              add_generation_prompt=True, preserve_thinking=preserve_thinking)
+      effort = body.get("reasoning_effort") if body.get("reasoning_effort") is not None else ct_kwargs.get("reasoning_effort", self.server.default_reasoning_effort)
+      enable_thinking = ct_kwargs.get("enable_thinking")
+      if enable_thinking is False or effort == "none":
+        render_kw["enable_thinking"] = False
+      else:
+        if enable_thinking is True: render_kw["enable_thinking"] = True
+        if effort is not None:
+          if getattr(self.server.model, "_is_qwen35", False) and effort == "high": effort = "xhigh"
+          render_kw["reasoning_effort"] = effort
       rendered = self.server.template.render(**render_kw)
       ids: list[int] = self.server.tok.encode(rendered)
       log_prefix += f"prep:{(time.perf_counter()-request_st)*1e3:5.0f} ms  {colored('--', 'BLACK')}  "
@@ -497,12 +514,24 @@ class Handler(VizHandler):
       # reply
       max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
       temp = float(body["temperature"]) if body.get("temperature") is not None else self.server.default_temperature
-      req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temp, log_prefix=log_prefix)
+      top_p = float(body["top_p"]) if body.get("top_p") is not None else self.server.default_top_p
+      top_k = int(body["top_k"]) if body.get("top_k") is not None else self.server.default_top_k
+      min_p = float(body["min_p"]) if body.get("min_p") is not None else self.server.default_min_p
+      presence_penalty = float(body["presence_penalty"]) if body.get("presence_penalty") is not None else self.server.default_presence_penalty
+      seed = int(body["seed"]) if body.get("seed") is not None else None
+      if "thinking_token_budget" in body:
+        raw_b = body["thinking_token_budget"]
+        thinking_budget = int(raw_b) if (raw_b is not None and int(raw_b) > 0) else None
+      else:
+        thinking_budget = self.server.default_thinking_token_budget
+      in_thinking = rendered.rstrip().endswith(tuple(f[0] for f in StreamRouter.FORMATS))
+      req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temp,
+                    log_prefix=log_prefix, top_p=top_p, top_k=top_k, min_p=min_p, presence_penalty=presence_penalty,
+                    seed=seed, thinking_token_budget=thinking_budget, in_thinking=in_thinking)
       stream_options = body.get("stream_options", {})
       include_usage = not body.get("stream") or stream_options.get("include_usage", False)
       continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
-      chunks = self.run_model(req, body["model"], include_usage, continuous_usage=continuous_usage,
-                              reasoning=rendered.rstrip().endswith(tuple(f[0] for f in StreamRouter.FORMATS)))
+      chunks = self.run_model(req, body["model"], include_usage, continuous_usage=continuous_usage, reasoning=in_thinking)
       if body.get("stream"): self.stream_json(chunks)
       else:
         out, reasoning, tool_calls, finish_reason = [], [], [], "stop"
@@ -528,10 +557,18 @@ class Handler(VizHandler):
 class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
   def __init__(self, server_address:tuple, model:Transformer, model_name:str, tok:SimpleTokenizer, template:typing.Any,
-               default_temperature:float|None=None, prefix_cache_gb:float|None=None, drafter:typing.Any=None):
+               default_temperature:float|None=None, prefix_cache_gb:float|None=None, drafter:typing.Any=None,
+               default_top_p:float=1.0, default_top_k:int=0, default_min_p:float=0.0, default_presence_penalty:float=0.0,
+               default_reasoning_effort:str|None=None, default_thinking_token_budget:int|None=None):
     self.model, self.model_name, self.tok, self.template, self.drafter = model, model_name, tok, template, drafter
     self.is_inkling = ("<|content_thinking|>" in tok._special_tokens and "<|message_model|>" in tok._special_tokens)
     self.default_temperature = float(default_temperature) if default_temperature is not None else (1.0 if self.is_inkling else 0.0)
+    self.default_top_p = float(default_top_p)
+    self.default_top_k = int(default_top_k)
+    self.default_min_p = float(default_min_p)
+    self.default_presence_penalty = float(default_presence_penalty)
+    self.default_reasoning_effort = default_reasoning_effort
+    self.default_thinking_token_budget = int(default_thinking_token_budget) if (default_thinking_token_budget is not None and int(default_thinking_token_budget) > 0) else None
     self.prefix_cache_gb = float(prefix_cache_gb) if prefix_cache_gb is not None else float(os.environ.get("PREFIX_CACHE_GB", "4.0"))
     self.waiting: queue.Queue[Request|None] = queue.Queue()
     self._metrics_lock = threading.Lock()
@@ -1103,7 +1140,11 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     prompt_tokens = len(req.ids)
     st = pt = time.perf_counter()
     try:
-      for next_id in self.model.generate(req.ids, temperature=req.temperature):
+      for next_id in self.model.generate(
+          req.ids, temperature=req.temperature, top_k=req.top_k, top_p=req.top_p, min_p=req.min_p,
+          presence_penalty=req.presence_penalty, seed=req.seed, thinking_token_budget=req.thinking_token_budget,
+          think_start_id=self.tok._special_tokens.get("<think>"), think_end_id=self.tok._special_tokens.get("</think>"),
+          in_thinking=req.in_thinking):
         if n == 0: stderr_log(f"prefill:{(prompt_tokens-cache_start_pos)/((pt:=time.perf_counter())-st):4.0f} tok/s  {colored('--', 'BLACK')}  ")
         if self.tok.is_end(next_id): break
         if req.disconnected(): return

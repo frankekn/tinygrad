@@ -1,5 +1,5 @@
 from __future__ import annotations
-import sys, argparse, json, time, re
+import sys, os, argparse, json, time, re
 from typing import TYPE_CHECKING
 from tinygrad import nn
 from tinygrad.uop.ops import UOp, Ops
@@ -82,6 +82,13 @@ def main():
   parser.add_argument("--max_batch", type=int, default=1, help="Max concurrent decode slots for serving")
   parser.add_argument("--model_alias", type=str, default=None, help="Advertised model id for /v1/models")
   parser.add_argument("--default_temperature", type=float, default=None, help="Default sampling temperature when omitted by client")
+  parser.add_argument("--default_top_p", type=float, default=None, help="Default top_p when omitted by client")
+  parser.add_argument("--default_top_k", type=int, default=None, help="Default top_k when omitted by client")
+  parser.add_argument("--default_min_p", type=float, default=None, help="Default min_p when omitted by client")
+  parser.add_argument("--default_presence_penalty", type=float, default=None, help="Default presence_penalty when omitted by client")
+  parser.add_argument("--default_reasoning_effort", type=str, default=None, help="Default reasoning_effort when omitted by client")
+  parser.add_argument("--default_thinking_token_budget", type=int, default=None, help="Default thinking_token_budget when omitted by client")
+  parser.add_argument("--prefill_chunk", type=int, default=None, help="Override prefill chunk size")
   parser.add_argument("--prefix_cache_gb", type=float, default=None, help="Max GPU memory in GiB for global prefix checkpoint pool (0 to disable)")
   parser.add_argument("--kv_cache", type=str, choices=("fp16", "fp8"), default="fp16", help="Full-KV cache precision on CUDA (fp16 or fp8)")
   parser.add_argument("--dflash2", type=str, default=None, help="Path to Inkling-2-Mini DFlash 2 drafter HF directory")
@@ -95,8 +102,9 @@ def main():
   st = time.perf_counter()
   with Context(DEBUG=max(DEBUG.value, 1 if args.serve else 0)):
     path = fetch(models.get(args.model, args.model))
-    if path.is_dir(): model, kv = Transformer.from_hf(path, args.max_context, shard=args.shard)
+    if path.is_dir(): model, kv = Transformer.from_hf(path, args.max_context, shard=args.shard, max_batch=args.max_batch, kv_cache=args.kv_cache)
     else: model, kv = Transformer.from_gguf(path, args.max_context, shard=args.shard, max_batch=args.max_batch, kv_cache=args.kv_cache, lora=args.lora)
+  if args.prefill_chunk is not None: model.prefill_chunk = args.prefill_chunk
   model_name = args.model_alias or kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
   print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "
@@ -104,7 +112,8 @@ def main():
         f"max context {args.max_context} on {nn.state.get_parameters(model)[0].device}")
 
   # get tokenizer
-  tok = SimpleTokenizer.from_hf(path, preset='glm4') if path.is_dir() else SimpleTokenizer.from_gguf_kv(kv)
+  is_qwen35 = getattr(model, "_is_qwen35", False) or kv.get("model_type") == "qwen3_5" or any(a.startswith("Qwen3_5") for a in kv.get("architectures", []))
+  tok = SimpleTokenizer.from_hf(path, preset='qwen35' if is_qwen35 else 'glm4') if path.is_dir() else SimpleTokenizer.from_gguf_kv(kv)
 
   # use the model's chat template if jinja2 is available (enables model-specific formatting)
   template: jinja2.Template|FallbackTemplate = FallbackTemplate(tok)
@@ -145,10 +154,26 @@ def main():
       print(f"loaded DFlash 2 drafter from \"{args.dflash2}\" (adaptive_b1={drafter.adaptive_b1}, step_ms={drafter._step_ms_by_b})")
 
   # start server
-  if args.serve: LLMServer((args.host, args.serve), model, model_name, tok, template,
-                           default_temperature=args.default_temperature,
-                           prefix_cache_gb=args.prefix_cache_gb,
-                           drafter=drafter).serve_forever()
+  if args.serve:
+    gen_cfg = kv.get("_generation_config") or {}
+    def_temp = args.default_temperature if args.default_temperature is not None else gen_cfg.get("temperature")
+    def_top_p = args.default_top_p if args.default_top_p is not None else float(gen_cfg.get("top_p", 1.0))
+    def_top_k = args.default_top_k if args.default_top_k is not None else int(gen_cfg.get("top_k", 0))
+    def_min_p = args.default_min_p if args.default_min_p is not None else float(gen_cfg.get("min_p", 0.0))
+    def_pres = args.default_presence_penalty if args.default_presence_penalty is not None else float(gen_cfg.get("presence_penalty", 0.0))
+    def_effort = args.default_reasoning_effort if args.default_reasoning_effort is not None else ("medium" if is_qwen35 else None)
+    env_budget = os.environ.get("TC_DEFAULT_THINKING_TOKEN_BUDGET", "").strip()
+    def_budget = args.default_thinking_token_budget if args.default_thinking_token_budget is not None else (int(env_budget) if env_budget.isdigit() and int(env_budget) > 0 else None)
+    LLMServer((args.host, args.serve), model, model_name, tok, template,
+              default_temperature=def_temp,
+              prefix_cache_gb=args.prefix_cache_gb,
+              drafter=drafter,
+              default_top_p=def_top_p,
+              default_top_k=def_top_k,
+              default_min_p=def_min_p,
+              default_presence_penalty=def_pres,
+              default_reasoning_effort=def_effort,
+              default_thinking_token_budget=def_budget).serve_forever()
 
   # do benchmark
   if args.benchmark is not None:

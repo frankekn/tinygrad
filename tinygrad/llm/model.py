@@ -1,7 +1,8 @@
 from __future__ import annotations
-import copy, enum, functools, gc, itertools, json, math, pathlib, re
+import copy, enum, functools, gc, itertools, json, math, mmap, pathlib, re, struct
 from dataclasses import dataclass, replace
 from typing import Callable
+import numpy as np
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device, Context
 from tinygrad.dtype import DType, least_upper_dtype
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed, ggml_data_to_tensor
@@ -1706,7 +1707,11 @@ class GatedDeltaNetBlock(FFNBlock):
     q, k, v = conv_outs if is_kda else conv_outs[0].split([self.q_dim, self.q_dim, self.conv_channels - 2*self.q_dim], dim=-1)
     q, k = (z.reshape(B, T_pad, self.num_k_heads, self.head_k_dim) for z in (q, k))
     # l2 norm x/sqrt(sum(x²)+1e-6) as in the FLA kernels, then the v heads share the k heads
-    q, k = ((z.rmsnorm(eps=1e-6/self.head_k_dim) / self.head_k_dim**0.5).repeat(1, 1, self.num_v_heads//self.num_k_heads, 1) for z in (q, k))
+    rep = self.num_v_heads // self.num_k_heads
+    if getattr(self, "gdn_repeat_interleave", False):
+      q, k = ((z.rmsnorm(eps=1e-6/self.head_k_dim) / self.head_k_dim**0.5).repeat_interleave(rep, dim=2) for z in (q, k))
+    else:
+      q, k = ((z.rmsnorm(eps=1e-6/self.head_k_dim) / self.head_k_dim**0.5).repeat(1, 1, rep, 1) for z in (q, k))
     v = v.reshape(B, T_pad, self.num_v_heads, self.head_v_dim)
     # layout the per-step operands to broadcast against the (B, H, V, K) state
     q, k, v, beta = (z.transpose(1, 2).float() for z in (q, k, v, beta))
@@ -1789,6 +1794,10 @@ class Transformer:
     # we specialize the JIT for prefill and rollout
     self.prefill_jit = TinyJit(self.forward)
     self.rollout_jit = TinyJit(self.forward)
+    self.prefill_logits_jit = TinyJit(self.forward_logits)
+    self.rollout_logits_jit = TinyJit(self.forward_logits)
+    self.prefill_chunk: int|None = None
+    self._is_qwen35: bool = False
     self._rollout_graph_jits: dict[int, TinyJit] = {}
     self._rollout_graph_jit = self._rollout_graph_jits.setdefault(1, TinyJit(self._forward_graph))
     self._pos_buf: Tensor|None = None
@@ -1906,6 +1915,13 @@ class Transformer:
     sampled = cuda_sample_logits(logits, temperature, pos_buf, self.config.vocab_size, self.config.logit_softcap,
                                  out_buf=out_buf, seed_buf=self._seed_buf, use_last_pos=True)
     Tensor.realize(sampled, taps)
+
+  def forward_logits(self, tokens:Tensor, *start_pos:int|UOp) -> Tensor:
+    logits = self._forward_body(tokens, start_pos)
+    assert isinstance(logits, Tensor)
+    if (cap:=self.config.logit_softcap): logits = (logits / cap).tanh() * cap
+    if logits.shape[-1] != self.config.vocab_size: logits = logits[:, :self.config.vocab_size]
+    return logits.float().to("CPU").contiguous()
 
   def forward(self, tokens:Tensor, temperature:Tensor, *start_pos:int|UOp) -> Tensor:
     logits = self._forward_body(tokens, start_pos)
@@ -2447,6 +2463,13 @@ class Transformer:
     positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
     return (self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit)(tokens.contiguous(), temperature, *positions)
 
+  def call_logits(self, tokens:Tensor, start_pos:StartPos) -> Tensor:
+    assert len(start_pos) in (1, tokens.shape[0]), "expected one shared position or one position per batch row"
+    if self._position_count is None: self._position_count = len(start_pos)
+    assert len(start_pos) == self._position_count, "position count is fixed for this model"
+    positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
+    return (self.prefill_logits_jit if resolve(tokens.shape[1] != 1) else self.rollout_logits_jit)(tokens.contiguous(), *positions)
+
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None,
                 realize=bool(getenv("REALIZE", 0)), shard:int=1, max_batch:int=1, kv_cache:str="fp16",
@@ -2894,10 +2917,13 @@ class Transformer:
 
   @staticmethod
   def from_hf(path:str|pathlib.Path, max_context:int|None=None,
-              realize=bool(getenv("REALIZE", 0)), shard:int=1, max_batch:int=1) -> tuple[Transformer, dict]:
+              realize=bool(getenv("REALIZE", 0)), shard:int=1, max_batch:int=1, kv_cache:str="fp16") -> tuple[Transformer, dict]:
     path = pathlib.Path(path)
     cfg = json.loads((path/'config.json').read_text())
-    assert cfg['architectures'][0] == 'GlmMoeDsaForCausalLM', "from_hf only supports glm-dsa checkpoints"
+    arch = cfg['architectures'][0]
+    if arch in ('Qwen3_5ForConditionalGeneration', 'Qwen3_5ForCausalLM'):
+      return Transformer._from_hf_qwen35(path, cfg, max_context=max_context, shard=shard, max_batch=max_batch, kv_cache=kv_cache)
+    assert arch == 'GlmMoeDsaForCausalLM', f"from_hf does not support architecture {arch}"
     assert shard >= 1 and cfg['num_attention_heads'] % shard == 0, "tensor parallel must divide the attention heads"
     devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
     hf_names = {'token_embd.weight': 'model.embed_tokens.weight', 'output_norm.weight': 'model.norm.weight', 'output.weight': 'lm_head.weight',
@@ -2971,7 +2997,147 @@ class Transformer:
       for s, data in zip(params, packed): s.replace(data.bitcast(s.dtype))
     return model, cfg
 
+  @staticmethod
+  def _from_hf_qwen35(path:pathlib.Path, cfg:dict, max_context:int|None=None,
+                      shard:int=1, max_batch:int=1, kv_cache:str="fp16") -> tuple[Transformer, dict]:
+    assert shard == 1, "Qwen3.5 HF MXFP4 loader currently supports shard=1"
+    tc = cfg.get("text_config", cfg)
+    dev = Device.canonicalize(f"{Device.DEFAULT}:0")
+    head_dim = int(tc["head_dim"])
+    rope_dim = int(round(head_dim * float(tc.get("partial_rotary_factor", 1.0))))
+    rope_theta = float(tc.get("rope_parameters", {}).get("rope_theta", tc.get("rope_theta", 10000000.0)))
+    v_heads = int(tc["linear_num_value_heads"])
+    v_dim = int(tc["linear_value_head_dim"])
+    ssm = SSMConfig(conv_kernel=int(tc["linear_conv_kernel_dim"]), state_size=int(tc["linear_key_head_dim"]),
+                    group_count=int(tc["linear_num_key_heads"]), time_step_rank=v_heads, inner_size=v_heads * v_dim, silu_gate=True)
+    layer_types = tc.get("layer_types")
+    if layer_types is not None:
+      ssm_layers = tuple(t == "linear_attention" for t in layer_types)
+    else:
+      interval = int(tc.get("full_attention_interval", 4))
+      ssm_layers = tuple((i + 1) % interval != 0 for i in range(int(tc["num_hidden_layers"])))
+    max_pos = int(tc["max_position_embeddings"])
+    config = TransformerConfig(
+      num_blocks=int(tc["num_hidden_layers"]), dim=int(tc["hidden_size"]), hidden_dim=int(tc["intermediate_size"]),
+      n_heads=int(tc["num_attention_heads"]), n_kv_heads=int(tc["num_key_value_heads"]), norm_eps=float(tc["rms_norm_eps"]),
+      vocab_size=int(tc["vocab_size"]), head_dim=head_dim, v_head_dim=head_dim, rope_theta=rope_theta, rope_dim=rope_dim,
+      max_context=min(max_context, max_pos) if max_context is not None else max_pos,
+      qk_norm=head_dim, attn_output_gate=bool(tc.get("attn_output_gate", True)), ssm=ssm, ssm_layers=ssm_layers,
+      rope_interleave=False, padded_vocab_size=int(tc["vocab_size"]))
+    model = Transformer(config, max_batch=max_batch, kv_cache=kv_cache)
+    model._is_qwen35 = True
+
+    index = path / "model.safetensors.index.json"
+    if index.exists():
+      weight_map = json.loads(index.read_text())["weight_map"]
+      st_files = sorted(set(weight_map.values()))
+    else:
+      st_files = ["model.safetensors"]
+      weight_map = None
+
+    # Open safetensors files via mmap so we stream per-tensor onto GPU without duplicating the full 19.8 GB file in host RAM.
+    opened: list[tuple] = []
+    tensor_loc: dict[str, tuple[mmap.mmap, int, dict]] = {}
+    try:
+      for fname in st_files:
+        f = open(path / fname, "rb")
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        opened.append((f, mm))
+        hdr_len = struct.unpack("<Q", mm[:8])[0]
+        hdr = json.loads(mm[8:8 + hdr_len])
+        base = 8 + hdr_len
+        for k, meta in hdr.items():
+          if k == "__metadata__" or k.startswith("model.visual.") or k.startswith("mtp."): continue
+          tensor_loc[k] = (mm, base, meta)
+
+      prefix = "model.language_model." if "model.language_model.embed_tokens.weight" in tensor_loc else "model."
+
+      def read_np(key:str) -> tuple[np.ndarray, str]:
+        mm, base, meta = tensor_loc[key]
+        s, e = meta["data_offsets"]
+        dt = meta["dtype"]
+        shape = tuple(meta["shape"])
+        np_dt = {"U8": np.uint8, "BF16": np.uint16, "F16": np.float16, "F32": np.float32}[dt]
+        return np.frombuffer(mm, dtype=np_dt, count=(e - s) // np.dtype(np_dt).itemsize, offset=base + s).reshape(shape), dt
+
+      def read_f32(key:str) -> np.ndarray:
+        arr, dt = read_np(key)
+        if dt == "BF16": return (arr.astype(np.uint32) << 16).view(np.float32)
+        return arr.astype(np.float32, copy=True)
+
+      def to_gpu_bf16(key:str) -> Tensor:
+        arr, dt = read_np(key)
+        if dt == "BF16": return Tensor(np.ascontiguousarray(arr), dtype=dtypes.uint16).bitcast(dtypes.bfloat16).to(dev).realize()
+        return Tensor(arr.astype(np.float32, copy=True), dtype=dtypes.float32).cast(dtypes.bfloat16).to(dev).realize()
+
+      def to_gpu_f32(arr:np.ndarray) -> Tensor:
+        return Tensor(np.ascontiguousarray(arr, dtype=np.float32), dtype=dtypes.float32).to(dev).realize()
+
+      def load_linear(lin:Linear, hf_base:str) -> None:
+        wk, sk = f"{hf_base}.weight", f"{hf_base}.weight_scale"
+        if sk in tensor_loc:
+          w_u8, _ = read_np(wk)
+          s_u8, _ = read_np(sk)
+          packed_np = _repack_quark_mxfp4_to_ggml(w_u8, s_u8)
+          packed = Tensor(packed_np, dtype=dtypes.uint8).to(dev).realize()
+          del packed_np
+          lin.ggml_type = 39  # GGML MXFP4
+          lin.packed = packed
+          lin.shard_axis = None
+          lin.weight = ggml_data_to_tensor(packed, lin.out_features * lin.in_features, 39).reshape(lin.out_features, lin.in_features)
+        else:
+          lin.weight = to_gpu_bf16(wk)
+
+      # Global tensors
+      model.token_embd.weight = to_gpu_bf16(f"{prefix}embed_tokens.weight")
+      model.output_norm.weight = to_gpu_f32(1.0 + read_f32(f"{prefix}norm.weight"))
+      lm_key = "lm_head.weight" if "lm_head.weight" in tensor_loc else f"{prefix}embed_tokens.weight"
+      model.output.weight = to_gpu_bf16(lm_key)
+
+      # Per-layer weights
+      for i, blk in enumerate(model.blk):
+        lp = f"{prefix}layers.{i}."
+        blk.attn_norm.weight = to_gpu_f32(1.0 + read_f32(f"{lp}input_layernorm.weight"))
+        blk.ffn_norm.weight = to_gpu_f32(1.0 + read_f32(f"{lp}post_attention_layernorm.weight"))
+        load_linear(blk.ffn_gate, f"{lp}mlp.gate_proj")
+        load_linear(blk.ffn_up, f"{lp}mlp.up_proj")
+        load_linear(blk.ffn_down, f"{lp}mlp.down_proj")
+        if isinstance(blk, GatedDeltaNetBlock):
+          blk.gdn_repeat_interleave = True
+          load_linear(blk.attn_qkv, f"{lp}linear_attn.in_proj_qkv")
+          load_linear(blk.attn_gate, f"{lp}linear_attn.in_proj_z")
+          load_linear(blk.ssm_alpha, f"{lp}linear_attn.in_proj_a")
+          load_linear(blk.ssm_beta, f"{lp}linear_attn.in_proj_b")
+          load_linear(blk.ssm_out, f"{lp}linear_attn.out_proj")
+          conv_w = read_f32(f"{lp}linear_attn.conv1d.weight")
+          if conv_w.ndim == 3 and conv_w.shape[1] == 1: conv_w = conv_w[:, 0, :]
+          blk.ssm_conv1d["weight"] = to_gpu_f32(conv_w)
+          blk.ssm_dt["bias"] = to_gpu_f32(read_f32(f"{lp}linear_attn.dt_bias"))
+          blk.ssm_a = to_gpu_f32(-np.exp(read_f32(f"{lp}linear_attn.A_log")))
+          # Qwen3_5RMSNormGated uses direct weight (NOT 1 + weight)
+          blk.ssm_norm.weight = to_gpu_f32(read_f32(f"{lp}linear_attn.norm.weight"))
+        else:
+          assert isinstance(blk, TransformerBlock)
+          load_linear(blk.attn_q, f"{lp}self_attn.q_proj")
+          load_linear(blk.attn_k, f"{lp}self_attn.k_proj")
+          load_linear(blk.attn_v, f"{lp}self_attn.v_proj")
+          load_linear(blk.attn_output, f"{lp}self_attn.o_proj")
+          blk.attn_q_norm.weight = to_gpu_f32(1.0 + read_f32(f"{lp}self_attn.q_norm.weight"))
+          blk.attn_k_norm.weight = to_gpu_f32(1.0 + read_f32(f"{lp}self_attn.k_norm.weight"))
+    finally:
+      for f, mm in opened:
+        mm.close()
+        f.close()
+
+    gen_cfg_path = path / "generation_config.json"
+    if gen_cfg_path.exists(): cfg["_generation_config"] = json.loads(gen_cfg_path.read_text())
+    return model, cfg
+
   def warmup(self):
+    if self._pos_buf is None and amd_custom_kernels_supported(self.token_embd.weight.device):
+      # Warm both prefill_logits_jit (n_toks=2) and rollout_logits_jit (n_toks=1) through capture + replay
+      for _ in range(2): list(zip(range(3), self.generate([0, 0])))
+      return
     for _ in range(2): list(zip(range(2), self.generate([0])))
 
   def get_start_pos(self, tokens:list[int]) -> int:
@@ -2982,19 +3148,79 @@ class Transformer:
     prefix_len = sum(1 for _ in itertools.takewhile(lambda ab: ab[0] == ab[1], zip(tokens[:-1], self._cached_tokens)))
     return min(block._reusable_prefix_len(prefix_len, len(self._cached_tokens)) for block in self.blk)
 
-  def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0):
+  def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0,
+               top_k:int=0, top_p:float=1.0, min_p:float=0.0, presence_penalty:float=0.0,
+               seed:int|None=None, thinking_token_budget:int|None=None,
+               think_start_id:int|None=None, think_end_id:int|None=None, in_thinking:bool=False):
+    amd_ok = amd_custom_kernels_supported(self.token_embd.weight.device)
     if chunk_size is None:
-      chunk_size = getenv("CUDA_PREFILL_CHUNK", 1024) if (self._pos_buf is not None and self.config.num_experts >= 64) else 32
-    if self.has_recurrent_block and not amd_custom_kernels_supported(self.token_embd.weight.device): chunk_size = 1
+      if self._pos_buf is not None and self.config.num_experts >= 64: chunk_size = getenv("CUDA_PREFILL_CHUNK", 1024)
+      elif self.has_recurrent_block and amd_ok: chunk_size = int(self.prefill_chunk or getenv("AMD_PREFILL_CHUNK", 256))
+      else: chunk_size = 32
+    if self.has_recurrent_block and not amd_ok: chunk_size = 1
+    use_cpu_sampler = (self._pos_buf is None) and (
+      amd_ok or top_k > 0 or top_p < 1.0 or min_p > 0.0 or presence_penalty != 0.0
+      or seed is not None or thinking_token_budget is not None)
     v_start_pos = UOp.variable("start_pos", 0, self.max_context-1)
     v_toks = UOp.variable("toks", 1, chunk_size)
-    # TODO: use UOp.variable for temperature once float variables are supported
-    temp = Tensor([temperature])
     # assign all input tokens once, then slice from start_pos for the model call
     t = Tensor(tokens + [0] * (self.max_context - len(tokens)), dtype="int32").reshape(1, self.max_context)
     # recompute start_pos from what's currently valid in the caches
     start_pos = self.get_start_pos(tokens)
-    out, prompt_len = None, len(tokens)
+    prompt_len = len(tokens)
+    if use_cpu_sampler:
+      rng = np.random.default_rng(seed) if seed is not None else None
+      seen_tokens: set[int] = set()
+      thinking = bool(in_thinking)
+      think_count = 0
+      budget = int(thinking_token_budget) if (thinking_token_budget is not None and int(thinking_token_budget) > 0) else None
+      last_tok: int | None = None
+      tok_in = getattr(self, "_tok_in_buf", None)
+      if tok_in is None:
+        tok_in = Tensor([[0]], dtype="int32", device="CPU").realize()
+        self._tok_in_buf = tok_in
+      tok_in_view = np.frombuffer(tok_in.uop.buffer.as_memoryview(allow_zero_copy=True), dtype=np.int32)
+      while len(tokens) < self.max_context:
+        n_toks = min(chunk_size, len(tokens) - start_pos)
+        for i in self.config.ple.layers if self.config.ple else (): self.blk[i].ple.write_rows(tokens, start_pos, n_toks, chunk_size)
+        sp = v_start_pos.bind(start_pos)
+        if start_pos < prompt_len:
+          if n_toks == 1:
+            tok_in_view[0] = tokens[start_pos]
+            inp = tok_in
+          else:
+            inp = t[:, sp:sp+v_toks.bind(n_toks)]
+        else:
+          assert last_tok is not None
+          tok_in_view[0] = last_tok
+          inp = tok_in
+        logits_t = self.call_logits(inp, (sp,)).realize()
+        start_pos += n_toks
+        # chunked prefill: keep processing until all prompt tokens are consumed
+        if start_pos < len(tokens): continue
+        if thinking and budget is not None and think_count >= budget and think_end_id is not None:
+          next_tok = int(think_end_id)
+          thinking = False
+        else:
+          buf = getattr(logits_t.uop, "buffer", None)
+          if buf is not None and isinstance(buf.device, str) and buf.device.startswith("CPU"):
+            logits_np = np.frombuffer(buf.as_memoryview(allow_zero_copy=True), dtype=np.float32)
+          else:
+            logits_np = logits_t[0].numpy()
+          next_tok = sample_token(logits_np, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
+                                  presence_penalty=presence_penalty, seen_tokens=seen_tokens, rng=rng)
+          if think_start_id is not None and next_tok == think_start_id: thinking = True
+          elif think_end_id is not None and next_tok == think_end_id: thinking = False
+          elif thinking: think_count += 1
+        seen_tokens.add(next_tok)
+        last_tok = next_tok
+        tokens.append(next_tok)
+        self._cached_tokens = tokens[:-1]
+        yield next_tok
+      return
+    # TODO: use UOp.variable for temperature once float variables are supported
+    temp = Tensor([temperature])
+    out = None
     while len(tokens) < self.max_context:
       n_toks = min(chunk_size, len(tokens) - start_pos)
       for i in self.config.ple.layers if self.config.ple else (): self.blk[i].ple.write_rows(tokens, start_pos, n_toks, chunk_size)
@@ -3007,3 +3233,58 @@ class Transformer:
       tokens.append(out._host_toks[0] if hasattr(out, "_host_toks") else int(out.item()))
       self._cached_tokens = tokens[:-1]
       yield tokens[-1]
+
+def _repack_quark_mxfp4_to_ggml(w:np.ndarray, s:np.ndarray) -> np.ndarray:
+  """Losslessly repack Quark MXFP4 (weight [O, I//2] interleaved nibbles, scale [O, I//32] E8M0) to GGML MXFP4 (type 39)."""
+  assert w.dtype == np.uint8 and s.dtype == np.uint8
+  wg = w.reshape(w.shape[0], -1, 16)
+  assert s.shape == (wg.shape[0], wg.shape[1]), f"scale shape {s.shape} != {(wg.shape[0], wg.shape[1])}"
+  nibs = np.empty((wg.shape[0], wg.shape[1], 32), dtype=np.uint8)
+  nibs[..., 0::2] = wg & 0x0F
+  nibs[..., 1::2] = wg >> 4
+  qs = nibs[..., :16] | (nibs[..., 16:] << 4)
+  out = np.empty((wg.shape[0], wg.shape[1], 17), dtype=np.uint8)
+  out[..., 0] = s
+  out[..., 1:] = qs
+  return out.reshape(-1)
+
+def sample_token(logits:np.ndarray, temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0,
+                 presence_penalty:float=0.0, seen_tokens:set[int]|None=None, rng:np.random.Generator|None=None) -> int:
+  """Exact numpy token sampler supporting temperature, top_k, top_p, min_p, presence_penalty, and optional RNG seed."""
+  x = logits
+  if presence_penalty != 0.0 and seen_tokens:
+    x = x.astype(np.float32, copy=True)
+    idx_seen = [t for t in seen_tokens if 0 <= t < x.shape[0]]
+    if idx_seen: x[idx_seen] -= float(presence_penalty)
+  if temperature <= 0.0: return int(np.argmax(x))
+  idx: np.ndarray | None = None
+  if top_k > 0 and top_k < x.shape[0]:
+    idx = np.argpartition(x, -top_k)[-top_k:]
+    sub = x[idx].astype(np.float64)
+  else:
+    sub = x.astype(np.float64)
+  sub = sub / float(temperature)
+  sub -= np.max(sub)
+  probs = np.exp(sub)
+  total = float(probs.sum())
+  if not math.isfinite(total) or total <= 0.0: return int(np.argmax(x))
+  probs /= total
+  if min_p > 0.0:
+    thresh = float(min_p) * float(probs.max())
+    mask = probs >= thresh
+    if np.any(mask):
+      probs = probs[mask]
+      idx = idx[mask] if idx is not None else np.flatnonzero(mask)
+      probs /= probs.sum()
+  if 0.0 < top_p < 1.0 and probs.shape[0] > 1:
+    order = np.argsort(probs)[::-1]
+    sp = probs[order]
+    csum = np.cumsum(sp)
+    cutoff = int(np.searchsorted(csum, float(top_p), side="left")) + 1
+    cutoff = max(1, min(cutoff, sp.shape[0]))
+    keep = order[:cutoff]
+    probs = probs[keep]
+    idx = idx[keep] if idx is not None else keep
+    probs /= probs.sum()
+  choice = int((rng if rng is not None else np.random.default_rng()).choice(probs.shape[0], p=probs))
+  return int(idx[choice]) if idx is not None else choice
