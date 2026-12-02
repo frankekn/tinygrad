@@ -823,7 +823,7 @@ class FFNBlock:
           return 4 if (M_max <= 8 and e.in_features % 128 == 0 and e.in_features <= 4608) else 8
         if e.fp8_weight is not None and e.fp8_scale is not None and e.in_features % 16 == 0:
           if M_max >= 512 and e.in_features % 64 == 0 and _supports_hw_fp4(e.weight.device): return 128
-          if M_max >= 16 and e.in_features % 64 == 0: return 64
+          if M_max >= 16 and e.in_features % 64 == 0: return 16 if (M_max <= 16 and getenv("MOE_FP8_TM16", 1)) else 64
           return 4 if M_max <= 4 else 8
         return None
       gu_tm, dn_tm = _grp_tm(gu, not hasattr(gu, 'bias')), _grp_tm(dn, False)
