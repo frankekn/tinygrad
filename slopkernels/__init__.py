@@ -227,11 +227,14 @@ def _b_flash_decode_fp8_slots() -> UOp:
   B, mb, H_KV, G, db, C, nb = (_t("B", 1, 64), _t("max_b", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 8),
                                _t("d_blks", 1, 8), _t("C", 1, 64), _t("n_blks", 1, 1 << 16))
   H, D, mklen = H_KV * G, db * 64, _v(5, "max_kv_len")
-  b1 = G * ((D + 4) * 2 + 8)
-  waves = (16 * b1 <= 65536).where(16, (8 * b1 <= 65536).where(8, (4 * b1 <= 65536).where(4, (2 * b1 <= 65536).where(2, 1))))
-  can_gs2 = (G % 2).eq(0) & (waves >= 2)
-  gs = (can_gs2 & (db.eq(2) | (db >= 4))).where(2, 1)
-  lpt = (db.eq(1)).where(8, (db.eq(2) & ((waves // gs) * G <= 112)).where(16, 32))
+  lpt = (db <= 2).where(8, (db <= 4).where(16, 32))
+  toks_w = 32 // lpt
+  can_gs2 = (G % 2).eq(0)
+  gs = (can_gs2 & (db >= 2)).where(2, 1)
+  b_step = G * ((D + 4) * 2 + 8)
+  max_steps = (8 * b_step <= 32768).where(8, (4 * b_step <= 32768).where(4, 2))
+  waves_n = (max_steps // toks_w).maximum(1)
+  waves = (waves_n * gs).minimum(16)
   k_part = _amd._amd_flash_decode_fp8_slots_partial(
     _p(0, (B, H, C, D), "f32"), _p(1, (B, H, C, 2), "f32"), _p(2, (B, H, 1, D), "f16"),
     _p(3, (2, mb, H_KV, nb * 64, D), "u8"), _p(4, (B,), "i32"), _p(5, (B,), "i32"),

@@ -49,6 +49,12 @@ def _fp8_u32_to_f32(u:UOp, word_sel:int, elem:int) -> UOp:
     f"({{{{ typedef float _fv2 __attribute__((__vector_size__(8))); _fv2 _f; "
     f"asm(\"{op}\" : \"=&v\"(_f) : \"v\"({{0}})); _f[{elem}]; }}}})",
     dtypes.float32, u, inline=True)
+def _fp8_u32_to_f32x2(u:UOp, word_sel:int) -> UOp:
+  op = "v_cvt_pk_f32_fp8_e64 %0, %1 op_sel:[1,0]" if word_sel else "v_cvt_pk_f32_fp8_e64 %0, %1"
+  return _nat(
+    f"({{{{ typedef float _fv2 __attribute__((__vector_size__(8))); _fv2 _f; "
+    f"asm(\"{op}\" : \"=&v\"(_f) : \"v\"({{0}})); __builtin_bit_cast(unsigned long, _f); }}}})",
+    dtypes.uint64, u, inline=True).reshape((1,)).bitcast(dtypes.float32)
 def _amd_fdot2(a:UOp, b:UOp, c:UOp) -> UOp:
   return _nat(f"__builtin_amdgcn_fdot2(__builtin_bit_cast({_H2T}, {{0}}), __builtin_bit_cast({_H2T}, {{1}}), {{2}}, false)", dtypes.float32, a, b, c)
 def _amd_byte_perm(a:UOp, b:UOp, sel:UOp) -> UOp:
@@ -1303,17 +1309,28 @@ def _amd_flash_decode_fp8_slots_partial(out:UOp, stats:UOp, q:UOp, cache_kv:UOp,
     ks_i = st_idx * step_stride + w_tok_id
     vl, w_u = (ks_i < vlen) if masked else None, UOp.range(fp8_u32_pl, rid, AxisType.UPCAST)
     ks_s = vl.where(ks_i, zw) if vl is not None else ks_i.minimum((max_n - 1).maximum(0))
-    vv = kv_u32[v_off_u32 + bh_base + ks_s * fp8_row_u32 + w_u].load()
-    return (kb.after(kb.after(*dep)[w_u].store(kv_u32[bh_base + ks_s * fp8_row_u32 + w_u].load()).end(w_u)),
+    kv_val = kv_u32[bh_base + ks_s * fp8_row_u32 + w_u].load(arg="nontemporal")
+    vv = kv_u32[v_off_u32 + bh_base + ks_s * fp8_row_u32 + w_u].load(arg="nontemporal")
+    return (kb.after(kb.after(*dep)[w_u].store(kv_val).end(w_u)),
             vb.after(vb.after(*dep)[w_u].store(vl.where(vv, z32) if vl is not None else vv).end(w_u)))
 
+  kh_reg = UOp.alloc((u32_pl,), dtypes.uint32, addrspace=AddrSpace.REG)
+  vf_reg = UOp.alloc((dpl,), dtypes.float32, addrspace=AddrSpace.REG)
+
   def comp_step(kb:UOp, vb:UOp, st_idx:UOp|None, a_in:UOp, m_in:UOp, s_in:UOp, rid:int) -> UOp:
-    h_u, w_d = UOp.range(Gw, rid), UOp.range(fp8_u32_pl, rid + 1)
+    w_u = UOp.range(fp8_u32_pl, rid + 5)
+    kw, vw = kb[w_u].load(), vb[w_u].load()
+    vp0, vp1 = _fp8_u32_to_f32x2(vw, 0), _fp8_u32_to_f32x2(vw, 1)
+    unp = UOp.group(
+      kh_reg[2 * w_u].store(_fp8_u32_to_f16x2(kw, False)),
+      kh_reg[2 * w_u + 1].store(_fp8_u32_to_f16x2(kw, True)),
+      vf_reg[4 * w_u + 0].store(vp0[0]), vf_reg[4 * w_u + 1].store(vp0[1]),
+      vf_reg[4 * w_u + 2].store(vp1[0]), vf_reg[4 * w_u + 3].store(vp1[1]),
+    ).end(w_u)
+    kh_r, vf_r = kh_reg.after(unp), vf_reg.after(unp)
+    h_u, w_d = UOp.range(Gw, rid), UOp.range(u32_pl, rid + 1)
     d_r = _reg((1,), 0.0, h_u)
-    kw = kb[w_d].load()
-    d0 = _amd_fdot2(qh_reg[h_u, 2 * w_d].load(), _fp8_u32_to_f16x2(kw, False), d_r.after(w_d)[0].load())
-    d1 = _amd_fdot2(qh_reg[h_u, 2 * w_d + 1].load(), _fp8_u32_to_f16x2(kw, True), d0)
-    d_v = d_r.after(d_r[0].store(d1).end(w_d))[0].load()
+    d_v = d_r.after(d_r[0].store(_amd_fdot2(qh_reg[h_u, w_d].load(), kh_r[w_d].load(), d_r.after(w_d)[0].load())).end(w_d))[0].load()
     for mask in (4, 2, 1): d_v = d_v + _lane_xor(d_v, mask, inline=True)
     d_v = (lanes_per_tok > 8).where(d_v + _lane_xor(d_v, 8, inline=True), d_v)
     d_v = (lanes_per_tok > 16).where(d_v + _lane_xor(d_v, 16, inline=True), d_v)
@@ -1321,14 +1338,8 @@ def _amd_flash_decode_fp8_slots_partial(out:UOp, stats:UOp, q:UOp, cache_kv:UOp,
     sc, old_m = vl.where(d_v, neg_inf) if vl is not None else d_v, m_in[h_u].load()
     new_m = _fast_fmax(old_m, sc)
     alpha, beta = _fast_exp2(old_m - new_m), vl.where(_fast_exp2(sc - new_m), zerof) if vl is not None else _fast_exp2(sc - new_m)
-    w_v = UOp.range(fp8_u32_pl, rid + 2)
-    vw = vb[w_v].load()
-    a_st = UOp.group(
-      acc_reg[h_u, 4 * w_v + 0].store(alpha * a_in[h_u, 4 * w_v + 0].load() + beta * _fp8_u32_to_f32(vw, 0, 0)),
-      acc_reg[h_u, 4 * w_v + 1].store(alpha * a_in[h_u, 4 * w_v + 1].load() + beta * _fp8_u32_to_f32(vw, 0, 1)),
-      acc_reg[h_u, 4 * w_v + 2].store(alpha * a_in[h_u, 4 * w_v + 2].load() + beta * _fp8_u32_to_f32(vw, 1, 0)),
-      acc_reg[h_u, 4 * w_v + 3].store(alpha * a_in[h_u, 4 * w_v + 3].load() + beta * _fp8_u32_to_f32(vw, 1, 1)),
-    ).end(w_v)
+    w_v = UOp.range(dpl, rid + 2)
+    a_st = acc_reg[h_u, w_v].store(alpha * a_in[h_u, w_v].load() + beta * vf_r[w_v].load()).end(w_v)
     return UOp.group(a_st, max_reg[h_u].store(new_m), sum_reg[h_u].store(alpha * s_in[h_u].load() + beta)).end(h_u)
 
   kb0, vb0, kb1, vb1 = (UOp.alloc((fp8_u32_pl,), dtypes.uint32, addrspace=AddrSpace.REG) for _ in range(4))

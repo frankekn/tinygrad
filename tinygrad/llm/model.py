@@ -762,6 +762,26 @@ class LoopCtrl:
     z = self.down[n](h.rmsnorm(eps=1e-6).cat(m.rmsnorm(eps=1e-6), dim=-1))
     return h * (1 - self.forget[n](z).tanh()) + m * self.gain[n](z).tanh()
 
+def _fuse_mxfp4_linears(linears:list[Linear], dev:str) -> Linear|None:
+  if not linears: return None
+  in_f = linears[0].in_features
+  for l in linears:
+    if l.ggml_type is None: l.set_quantized(l.weight)
+    if (l.packed is None or l.ggml_type != 39 or l.bias is not None or l.scale is not None
+        or l.weight_scale_inv is not None or l.groups != 1 or l.shard_axis is not None
+        or l.in_features != in_f or l.packed.device != dev):
+      return None
+  sum_out = sum(l.out_features for l in linears)
+  fused = Linear(in_f, sum_out, bias=False)
+  fused.ggml_type = 39
+  fused.shard_axis = None
+  fused.packed = Tensor.cat(*(l.packed.flatten() for l in linears), dim=0).contiguous().realize()
+  fused.weight = ggml_data_to_tensor(fused.packed, sum_out * in_f, 39).reshape(sum_out, in_f)
+  for l in linears:
+    l.packed = None
+    l.weight = Tensor.empty(0, device=dev)
+  return fused
+
 class FFNBlock:
   def __init__(self, config:TransformerConfig):
     self.config = config
@@ -1030,6 +1050,16 @@ class FFNBlock:
     if (hc:=self.config.hc) is not None and hc.pre_delayed: pre = rest.pop()
     return out, rest[0] if rest else None, pre
 
+  def _feed_forward_amd(self, x:Tensor) -> Tensor:
+    fused = getattr(self, "_amd_ffn_gate_up", None)
+    if fused is not None:
+      g, u = fused(x).chunk(2, dim=-1)
+      c = self.config
+      if c.situ is None and (c.swiglu_limit is None or c.swiglu_limit <= 0) and c.swiglu_alpha == 1.0 and c.swiglu_up_bias == 0.0:
+        return self.ffn_down(g.silu() * u)
+      return self.ffn_down(gated_activation(g, u, c))
+    return self._feed_forward(x, None)
+
   def forward_amd_slots(self, x:Tensor, slot_ids:Tensor, positions:Tensor, kv_lens:Tensor|None,
                         start_pos:int|UOp, T_valid:int|UOp, max_kv_len:UOp|None, slot_id_uop:UOp|None,
                         t_valid_t:Tensor|None) -> Tensor:
@@ -1040,7 +1070,7 @@ class FFNBlock:
                  t_valid_t:Tensor|None) -> Tensor:
       x = x + self._attention_amd_slots(self.attn_norm(x), slot_ids, positions, kv_lens,
                                         start_pos, T_valid, max_kv_len, slot_id_uop, t_valid_t)
-      return (x + self._feed_forward(self.ffn_norm(x), None)).contiguous()
+      return (x + self._feed_forward_amd(self.ffn_norm(x))).contiguous()
     return _run_amd(x, slot_ids, positions, kv_lens, start_pos, T_valid, max_kv_len, slot_id_uop, t_valid_t)
 
 class TransformerBlock(FFNBlock):
@@ -1115,7 +1145,10 @@ class TransformerBlock(FFNBlock):
   def _attention_amd_slots(self, x:Tensor, slot_ids:Tensor, positions:Tensor, kv_lens:Tensor|None,
                            start_pos:int|UOp, T_valid:int|UOp, max_kv_len:UOp|None, slot_id_uop:UOp|None,
                            t_valid_t:Tensor|None) -> Tensor:
-    q, k, v = self.attn_q(x), self.attn_k(x), self.attn_v(x)
+    if (qkv_lin := getattr(self, "_amd_attn_qkv", None)) is not None:
+      q, k, v = qkv_lin(x).split(list(self._amd_attn_qkv_dims), dim=-1)
+    else:
+      q, k, v = self.attn_q(x), self.attn_k(x), self.attn_v(x)
     if self.config.qk_norm and self.config.qk_norm != self.config.head_dim: q, k = self.attn_q_norm(q), self.attn_k_norm(k)
     B, T, _ = (int(x.shape[0]), int(x.shape[1]), int(x.shape[2]))
     if self.config.attn_output_gate:
@@ -1143,7 +1176,7 @@ class TransformerBlock(FFNBlock):
     kv_dep = Tensor(self.cache_kv.uop.after(w_dummy.uop))
     if T == 1:
       assert kv_lens is not None and max_kv_len is not None
-      C = min(max(16, 64 // (B * sh_hkv)), 64, ceildiv(N_phys, 64))
+      C = min(max(32, 128 // (B * sh_hkv)), 64, ceildiv(N_phys, 64))
       attn = _run_kernel("amd_flash_decode_fp8_slots", (B, self.config.n_heads, 1, D), x.device,
                          q.half().contiguous(), kv_dep, slot_ids, kv_lens, max_kv_len,
                          B=B, max_b=max_b, H_KV=sh_hkv, G=self.config.n_heads // sh_hkv, d_blks=D // 64, C=C, n_blks=N_phys // 64)
@@ -1818,16 +1851,28 @@ class GatedDeltaNetBlock(FFNBlock):
                            t_valid_t:Tensor|None) -> Tensor:
     B, T, _ = (int(x.shape[0]), int(x.shape[1]), int(x.shape[2]))
     assert not unwrap(self.config.ssm).kda, "AMD multi-slot GDN currently supports non-KDA GatedDeltaNet"
-    out_gate = self.attn_gate(x).reshape(B, T, self.num_v_heads, self.head_v_dim)
-    beta = self.ssm_beta(x).sigmoid().reshape(B, T, self.num_v_heads)
-    alpha_p = self.ssm_alpha(x)
+    if (qg_lin := getattr(self, "_amd_gdn_qkv_gate", None)) is not None:
+      qg = qg_lin(x)
+      qkv_in = qg[..., :self._amd_gdn_qkv_dim]
+      out_gate = qg[..., self._amd_gdn_qkv_dim:].reshape(B, T, self.num_v_heads, self.head_v_dim)
+    else:
+      qkv_in = self.attn_qkv(x)
+      out_gate = self.attn_gate(x).reshape(B, T, self.num_v_heads, self.head_v_dim)
+    if (ba_lin := getattr(self, "_amd_gdn_ba", None)) is not None:
+      ba = ba_lin(x)
+      nb = self._amd_gdn_beta_dim
+      beta = ba[..., :nb].sigmoid().reshape(B, T, self.num_v_heads)
+      alpha_p = ba[..., nb:]
+    else:
+      beta = self.ssm_beta(x).sigmoid().reshape(B, T, self.num_v_heads)
+      alpha_p = self.ssm_alpha(x)
     g, a = (alpha_p.float() + self.ssm_dt["bias"]).reshape(B, T, self.num_v_heads, -1), self.ssm_a.reshape(self.num_v_heads, -1)
     log_alpha = g.softplus() * a if (lb:=unwrap(self.config.ssm).gate_lower_bound) is None else (g * a.abs()).sigmoid() * lb
 
     max_b = int(self.conv_state.shape[0])
     tv_uop = T_valid if isinstance(T_valid, UOp) else UOp.const(int(T_valid))
     conv_out = _run_kernel("amd_short_conv_slots", (B, T, self.conv_channels), x.device,
-                           self.conv_state, self.attn_qkv(x).float().contiguous(),
+                           self.conv_state, qkv_in.float().contiguous(),
                            self.ssm_conv1d["weight"].flatten(1).float().contiguous(), slot_ids, positions, tv_uop,
                            batch=B, max_b=max_b, tokens=T, channels=self.conv_channels)
     assert conv_out is not None
@@ -1939,6 +1984,7 @@ class Transformer:
     self._amd_device: str | None = None
     self._amd_decode_states: dict[int, tuple] = {}
     self._amd_prefill_states: dict[int, tuple] = {}
+    self._amd_lm_head_jit: TinyJit | None = None
     self._amd_gdn_groups: list[tuple[int, int, list[tuple[Tensor, int, bool]]]] | None = None
     self._amd_full_blocks: list[TransformerBlock] | None = None
     self._amd_stage_bytes: int = 0
@@ -2572,6 +2618,34 @@ class Transformer:
     assert self.kv_cache == "fp8", f"AMD batched serving requires --kv_cache fp8, got {self.kv_cache!r}"
     self._amd_batched = True
     self._amd_device = device
+    self._amd_lm_head_jit = None
+    fused_any = False
+    for b in self.blk:
+      if hasattr(b, "ffn_gate") and hasattr(b, "ffn_up") and not hasattr(b, "ffn_down_exps"):
+        if (f := _fuse_mxfp4_linears([b.ffn_gate, b.ffn_up], device)) is not None:
+          b._amd_ffn_gate_up = f
+          fused_any = True
+      if type(b) is TransformerBlock and hasattr(b, "attn_q") and hasattr(b, "attn_k") and hasattr(b, "attn_v"):
+        dims = (b.attn_q.out_features, b.attn_k.out_features, b.attn_v.out_features)
+        if (f := _fuse_mxfp4_linears([b.attn_q, b.attn_k, b.attn_v], device)) is not None:
+          b._amd_attn_qkv_dims = dims
+          b._amd_attn_qkv = f
+          fused_any = True
+      if type(b) is GatedDeltaNetBlock and hasattr(b, "attn_qkv") and hasattr(b, "attn_gate"):
+        qkv_dim = b.attn_qkv.out_features
+        if (f := _fuse_mxfp4_linears([b.attn_qkv, b.attn_gate], device)) is not None:
+          b._amd_gdn_qkv_dim = qkv_dim
+          b._amd_gdn_qkv_gate = f
+          fused_any = True
+      if type(b) is GatedDeltaNetBlock and hasattr(b, "ssm_beta") and hasattr(b, "ssm_alpha"):
+        beta_dim = b.ssm_beta.out_features
+        if (f := _fuse_mxfp4_linears([b.ssm_beta, b.ssm_alpha], device)) is not None:
+          b._amd_gdn_beta_dim = beta_dim
+          b._amd_gdn_ba = f
+          fused_any = True
+    if fused_any:
+      Device[device].synchronize()
+      Device[device].allocator.free_cache()
     for b in self.blk:
       b._max_batch = self.max_batch
       b._kv_cache = self.kv_cache
@@ -2600,7 +2674,7 @@ class Transformer:
       x = blk.forward_amd_slots(x, slot_ids, positions, kv_lens, 0, 1, max_kv_len, None, None)
     return self.output(self.output_norm(x))[:, -1].float().to("CPU").contiguous()
 
-  def _forward_amd_prefill_logits(self, tok_cpu:Tensor, slot_cpu:Tensor, pos_cpu:Tensor, nt_cpu:Tensor,
+  def _forward_amd_prefill_hidden(self, tok_cpu:Tensor, slot_cpu:Tensor, pos_cpu:Tensor, nt_cpu:Tensor,
                                   sp_uop:UOp, tv_uop:UOp, sid_uop:UOp) -> Tensor:
     dev = self._amd_device
     assert dev is not None
@@ -2613,7 +2687,9 @@ class Transformer:
     for blk in self.blk:
       x = blk.forward_amd_slots(x, slot_ids, positions, None, sp_uop, tv_uop, None, sid_uop, t_valid_t)
     t_last = (t_valid_t - 1).reshape(1)
-    x_last = x[:, t_last]
+    return x[:, t_last].float().contiguous()
+
+  def _forward_amd_lm_head(self, x_last:Tensor) -> Tensor:
     return self.output(self.output_norm(x_last))[:, -1].float().to("CPU").contiguous()
 
   def _ensure_amd_decode_state(self, B:int):
@@ -2639,7 +2715,7 @@ class Transformer:
       nt_cpu = Tensor.zeros(1, dtype=dtypes.int32, device="CPU").realize()
       views = tuple(np.frombuffer(t.uop.buffer.as_memoryview(allow_zero_copy=True), dtype=np.int32)
                     for t in (tok_cpu, slot_cpu, pos_cpu, nt_cpu))
-      jit_fn = TinyJit(self._forward_amd_prefill_logits)
+      jit_fn = TinyJit(self._forward_amd_prefill_hidden)
       st = (jit_fn, tok_cpu, slot_cpu, pos_cpu, nt_cpu, *views)
       self._amd_prefill_states[chunk_size] = st
     return st
@@ -2661,14 +2737,14 @@ class Transformer:
                         end_pos:int|None=None, sampler:dict|None=None) -> int:
     stop_pos = len(tokens) if end_pos is None else min(int(end_pos), len(tokens))
     assert 0 <= start_pos < stop_pos <= len(tokens)
-    cs = int(chunk_size or self.prefill_chunk or getenv("AMD_PREFILL_CHUNK", 256))
+    cs = min(int(chunk_size or self.prefill_chunk or getenv("AMD_PREFILL_CHUNK", 512)), self.max_context)
     cs = max(32, (cs // 32) * 32)
     cs_small = 64 if cs > 64 else 0
     cs_tiny = 32 if cs > 32 else 0
     cuts = sorted(c for c in set(cut_points or ()) if start_pos < c <= stop_pos)
     cut_idx = 0
     sp = start_pos
-    last_logits_t: Tensor | None = None
+    last_x: Tensor | None = None
     v_sp = UOp.variable("amd_pf_sp", 0, self.max_context - 1)
     v_sid = UOp.variable("amd_pf_sid", 0, max(self.max_batch - 1, 1))
     while sp < stop_pos:
@@ -2693,7 +2769,7 @@ class Transformer:
         v_pos[0] = int(sp)
         v_nt[0] = int(nt)
         v_tv = UOp.variable(f"amd_pf_nt_{cs_use}", 1, cs_use).bind(nt)
-        last_logits_t = jit_fn(tok_cpu, slot_cpu, pos_cpu, nt_cpu, v_sp.bind(sp), v_tv, v_sid.bind(slot_id)).realize()
+        last_x = jit_fn(tok_cpu, slot_cpu, pos_cpu, nt_cpu, v_sp.bind(sp), v_tv, v_sid.bind(slot_id)).realize()
         assert self._amd_device is not None
         Device[self._amd_device].synchronize()
         sp += nt
@@ -2701,7 +2777,11 @@ class Transformer:
         if on_cut is not None and sp < len(tokens): on_cut(sp)
         cut_idx += 1
     if stop_pos < len(tokens): return -1
-    assert last_logits_t is not None
+    assert last_x is not None
+    if self._amd_lm_head_jit is None: self._amd_lm_head_jit = TinyJit(self._forward_amd_lm_head)
+    last_logits_t = self._amd_lm_head_jit(last_x).realize()
+    assert self._amd_device is not None
+    Device[self._amd_device].synchronize()
     logits_np = np.frombuffer(last_logits_t.uop.buffer.as_memoryview(allow_zero_copy=True), dtype=np.float32)
     return self._sample_from_logits_row(logits_np, temperature, seed=seed, sampler=sampler)
 
@@ -2870,7 +2950,7 @@ class Transformer:
 
   def warmup_batched(self, chunk_size:int|None=None):
     if getattr(self, "_amd_batched", False):
-      cs = int(chunk_size or self.prefill_chunk or getenv("AMD_PREFILL_CHUNK", 256))
+      cs = min(int(chunk_size or self.prefill_chunk or getenv("AMD_PREFILL_CHUNK", 512)), self.max_context)
       cs = max(32, (cs // 32) * 32)
       for n_len in sorted({l for l in (min(cs, 65), 33, 2) if l <= cs}, reverse=True):
         for _ in range(2): self.prefill_slot([0] * n_len, 0, 0, temperature=0.0, chunk_size=cs)
@@ -3652,7 +3732,7 @@ class Transformer:
     amd_ok = amd_custom_kernels_supported(self.token_embd.weight.device)
     if chunk_size is None:
       if self._pos_buf is not None and self.config.num_experts >= 64: chunk_size = getenv("CUDA_PREFILL_CHUNK", 1024)
-      elif self.has_recurrent_block and amd_ok: chunk_size = int(self.prefill_chunk or getenv("AMD_PREFILL_CHUNK", 256))
+      elif self.has_recurrent_block and amd_ok: chunk_size = int(self.prefill_chunk or getenv("AMD_PREFILL_CHUNK", 512))
       else: chunk_size = 32
     if self.has_recurrent_block and not amd_ok: chunk_size = 1
     use_cpu_sampler = (self._pos_buf is None) and (
